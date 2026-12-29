@@ -690,7 +690,7 @@ impl NotifView {
             }));
         let body = toasts::body_lines(&t.body);
         let (alpha, slide, _, _) = self.leave_state(id, Instant::now());
-        h_flex()
+        v_flex()
             .id(("notif", id as usize))
             .group("notif-row")
             .w_full()
@@ -699,8 +699,6 @@ impl NotifView {
             .when(alpha < 1.0 || slide > 0.0, |d| d.relative().left(px(slide)).opacity(alpha))
             .px(px(10.))
             .py(px(8.))
-            .gap(px(8.))
-            .items_start()
             .rounded(px(10.))
             .border_2()
             .border_color(if selected { ring } else { transparent_black() })
@@ -709,21 +707,28 @@ impl NotifView {
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_start()
                     .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .items_baseline()
-                            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.title.clone()))
-                            .child(div().flex_shrink_0().text_xs().text_color(secondary).child(when)),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_baseline()
+                                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.title.clone()))
+                                    .child(div().flex_shrink_0().text_xs().text_color(secondary).child(when)),
+                            )
+                            .when(!body.is_empty(), |d| d.child(div().w_full().line_clamp(3).text_ellipsis().text_xs().text_color(secondary).child(body))),
                     )
-                    .when(!body.is_empty(), |d| d.child(div().w_full().line_clamp(3).text_ellipsis().text_xs().text_color(secondary).child(body)))
-                    .children(self.preview_box(t.pictures.first(), look)),
+                    .when(removable, |d| d.child(div().flex_shrink_0().opacity(if selected { 1.0 } else { 0.0 }).group_hover("notif-row", |s| s.opacity(1.0)).child(x))),
             )
-            .when(removable, |d| d.child(div().flex_shrink_0().opacity(if selected { 1.0 } else { 0.0 }).group_hover("notif-row", |s| s.opacity(1.0)).child(x)))
+            // (under the text and the x, so it is as wide as an earlier screenshot's)
+            .children(self.preview_box(t.pictures.first(), look))
             .on_click(cx.listener(move |this, _, _, cx| match &stack {
                 Some(key) => this.set_open(key.clone(), true, cx),
                 None => this.open_app(id, cx),

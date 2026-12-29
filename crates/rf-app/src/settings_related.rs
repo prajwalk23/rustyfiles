@@ -25,7 +25,7 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         Sub::FilesSizes => &[(Sub::FileSearch, "rustyfiles'ın ad dizini (hızlı)")],
         Sub::AppearanceWindow => &[(Sub::AppearanceGlass, "Düz Dock (camsız)")],
         // (design 1.13: the other two of the five "compact" places, and the Dock's tray, whose homes are their own pages)
-        Sub::AppearanceText => &[(Sub::FilesView, "Sıkışık öğeler"), (Sub::AppearanceWindow, "Kompakt menüler"), (Sub::DockRight, "Tepsi simgeleri sık dursun")],
+        Sub::AppearanceText => &[(Sub::FilesView, "Sıkışık öğeler"), (Sub::AppearanceWindow, "Menü boyutu"), (Sub::DockRight, "Tepsi simgeleri sık dursun")],
         // (design 1.2.2: the two other places glass is, whose homes are elsewhere)
         Sub::AppearanceGlass => &[(Sub::DockAltTab, "Değiştiricinin arkasında cam"), (Sub::WindowsDialogs, "Aç / Kaydet penceresinde de HyperGlass")],
         Sub::DockGeneral => &[(Sub::Desktop, "Masaüstü simgelerini göster")],

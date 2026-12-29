@@ -373,20 +373,32 @@ pub struct Metrics {
 }
 
 pub fn metrics(liquid: bool) -> Metrics {
-    // Settings › "Compact menus", at the size of Windows' own: its classic menu's rows are 22 px apart at 100 % with 12 px text; ours
+    let m = unscaled(liquid, crate::settings::compact_menus(), crate::settings::medium_menus());
+    scaled(m, crate::settings::text_scale())
+}
+
+/// The measures at the usual text size, apart from the settings so that they can be tested.
+fn unscaled(liquid: bool, compact: bool, medium: bool) -> Metrics {
+    // Settings › "Menu size" at Compact, the size of Windows' own: its classic menu's rows are 22 px apart at 100 % with 12 px text; ours
     // keep 2 px more for their rounded highlight
-    let m = if crate::settings::compact_menus() {
+    if compact {
         if liquid {
             Metrics { row_h: 26.0, hl_h: 22.0, pad_x: 6.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 8.0 }
         } else {
             Metrics { row_h: 24.0, hl_h: 0.0, pad_x: 4.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 0.0 }
         }
+    } else if medium {
+        // "Menu size" at Medium: closer rows for the usual 14 px text
+        if liquid {
+            Metrics { row_h: 30.0, hl_h: 26.0, pad_x: 6.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 8.0 }
+        } else {
+            Metrics { row_h: 28.0, hl_h: 0.0, pad_x: 4.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 0.0 }
+        }
     } else if liquid {
         Metrics { row_h: 34.0, hl_h: 29.0, pad_x: 8.0, pad_y: 6.0, sep_h: 9.0, sep_inset: 10.0 }
     } else {
         Metrics { row_h: 32.0, hl_h: 0.0, pad_x: 4.0, pad_y: 4.0, sep_h: 9.0, sep_inset: 0.0 }
-    };
-    scaled(m, crate::settings::text_scale())
+    }
 }
 
 /// The measures for Settings › Appearance › "Text size": the rows, the panel's padding and the separators grow and shrink with the text,
@@ -507,13 +519,25 @@ mod tests {
     // (named imports: `super::*` would bring gpui's own `test` attribute along and shadow the standard one)
     use super::{
         Glide, LENS_RIM, SL_BOX_H, SL_REST_H, SL_REST_W, SL_TRACK_H, SW_H, SW_STALE, SW_W, SwitchMotion, TickSlot, black, dropdown_fill, glide_pos, has_tick_column, highlight_fill,
-        highlight_top, metrics, row_in_view, scaled, slide_progress, slider_centre, slider_layout, slider_thumb, slider_track_fill, switch_thumb, switch_thumb_fill, switch_track_fill, tick_cell, tick_slot, white,
+        highlight_top, metrics, row_in_view, scaled, slide_progress, slider_centre, slider_layout, slider_thumb, slider_track_fill, switch_thumb, switch_thumb_fill, switch_track_fill, tick_cell, tick_slot, unscaled, white,
     };
     use gpui::{Rgba, hsla};
     use std::time::{Duration, Instant};
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    /// Medium menus stand between the usual and the compact size, and compact wins when both flags are set.
+    #[test]
+    fn medium_menus_stand_between_the_usual_and_the_compact_ones() {
+        for liquid in [false, true] {
+            let (usual, medium, compact) = (unscaled(liquid, false, false), unscaled(liquid, false, true), unscaled(liquid, true, false));
+            assert!(compact.row_h < medium.row_h && medium.row_h < usual.row_h, "{compact:?} {medium:?} {usual:?}");
+            assert!(medium.hl_h <= medium.row_h);
+            assert_eq!(unscaled(liquid, true, true), compact);
+        }
+        assert_eq!(unscaled(false, false, true).row_h, 28.0);
     }
 
     #[test]

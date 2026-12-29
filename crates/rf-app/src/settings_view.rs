@@ -5107,9 +5107,19 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         (ag(AppearanceGroup::Window), card(
             p,
             L::Menu,
-            t!("Kompakt menüler"),
-            Some(t!("Menüler Windows'un kendi menüsü boyutunda olur: daha sık satırlar ve 12 piksel yazı")),
-            sw("compact-menus", p, s.compact_menus, |s, v| s.compact_menus = v),
+            t!("Menü boyutu"),
+            Some(t!("Sıkışık, Windows'un kendi menüsü boyutundadır (12 piksel yazı). Orta yoğunlukta, yazı küçülmeden satırlar sıklaşır.")),
+            // Two flags with at most one of them set, so that a saved "Compact menus" stays as it was.
+            dropdown(
+                "menu-size",
+                p,
+                if s.compact_menus { 2u8 } else if s.medium_menus { 1 } else { 0 },
+                vec![(0u8, t!("Normal").to_string()), (1, t!("Orta yoğunlukta").to_string()), (2, t!("Sıkışık").to_string())],
+                |s, v| {
+                    s.compact_menus = v == 2;
+                    s.medium_menus = v == 1;
+                },
+            ),
         )),
         // (a part of the File Explorer look, on Window with it: design 1.2.4, M22)
         (ag(AppearanceGroup::Window), card(

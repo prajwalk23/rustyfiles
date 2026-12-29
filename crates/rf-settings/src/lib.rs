@@ -1719,6 +1719,9 @@ pub struct Settings {
     /// Menus at the size of Windows' own: rows 24 px apart (Windows' classic menu: 22), 12 px text, narrower (issue 693, 6489).
     /// Works on its own, including for the desktop context menu.
     pub compact_menus: bool,
+    /// Menus between the usual and the compact ones: rows 28 px apart (30 with the glass look), the text stays 14 px, for those
+    /// who find the compact ones too small. `compact_menus` wins when both are on.
+    pub medium_menus: bool,
     /// With the Windows File Explorer look, the command bar stands over the list only, as without that look, instead of across the
     /// window over the sidebar too (issue 693).
     pub commandbar_over_list: bool,
@@ -3135,6 +3138,7 @@ impl Default for Settings {
             compact_window: false,
             explorer_metrics: false,
             compact_menus: false,
+            medium_menus: false,
             commandbar_over_list: false,
             commandbar_on_home: false,
             commandbar_on_home_explorer_look: true,
@@ -3610,6 +3614,7 @@ pub static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 pub static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static MEDIUM_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Which date the heatmap uses (0: latest of modified/created, 1: modified only), cheaper than the settings struct (issue 6503).
 pub static HEATMAP_DATE: AtomicU8 = AtomicU8::new(0);
 
@@ -3707,9 +3712,14 @@ pub fn list_text_px(window: &Window) -> Pixels {
     if explorer_metrics() { px(12.) } else { px(f32::from(window.rem_size()) * 0.875) }
 }
 
-/// Settings › "Compact menus": read by the menus' measures, where there is no `App` at hand.
+/// Settings › "Menu size" at Compact: read by the menus' measures, where there is no `App` at hand.
 pub fn compact_menus() -> bool {
     COMPACT_MENUS.load(Ordering::Relaxed)
+}
+
+/// "Menu size" at Medium, read as [`compact_menus`] is.
+pub fn medium_menus() -> bool {
+    MEDIUM_MENUS.load(Ordering::Relaxed)
 }
 
 /// Settings › Appearance › "Text size" as the base size (rem) of a window: the popup menus and lists open windows of their own, which

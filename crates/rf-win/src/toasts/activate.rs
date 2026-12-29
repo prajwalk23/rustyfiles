@@ -13,6 +13,8 @@
 //! 2. Sender's registered `CustomActivator` (`INotificationActivationCallback::Activate`) for non-protocol toasts.
 //! 3. Packaged app with non-empty foreground `launch` arguments -> `IApplicationActivationManager::ActivateApplication`.
 //!
+//! The open panel also reads a new notification's XML once, for its picture (`picture.rs`).
+//!
 //! PRIVACY: A toast's XML and `launch` string belong to the user and are never logged.
 
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -65,15 +67,17 @@ impl fmt::Debug for ToastLaunch {
     }
 }
 
-/// Extracts `launch` and `activationType` from a raw UTF-8 toast XML payload stored in `wpndatabase.db`.
-pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
+/// A stored payload as text: without its byte order mark and the NULs after it.
+pub(super) fn xml_text(payload: &[u8]) -> Option<&str> {
     let end = payload.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let text = std::str::from_utf8(&payload[..end]).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
-    if text.is_empty() {
-        return None;
-    }
-    let doc = roxmltree::Document::parse(text).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+/// Extracts `launch` and `activationType` from a raw UTF-8 toast XML payload stored in `wpndatabase.db`.
+pub fn parse_toast_xml(payload: &[u8]) -> Option<ToastLaunch> {
+    let doc = roxmltree::Document::parse(xml_text(payload)?).ok()?;
     let root = doc.root_element();
     if !root.has_tag_name("toast") {
         return None;
@@ -238,6 +242,16 @@ impl Drop for StmtGuard {
 
 /// Reads and parses the XML payload of toast `id` from the SQLite database at `db_path` in read-only mode.
 fn read_launch_from_db(db_path: &Path, id: u32) -> Option<ToastLaunch> {
+    let (_, payload) = read_payloads(db_path, &[id]).pop()?;
+    parse_toast_xml(&payload)
+}
+
+/// The XML payloads of the toasts `ids`, read-only. One that is not found (or a database that is busy) is left out.
+pub(super) fn read_payloads(db_path: &Path, ids: &[u32]) -> Vec<(u32, Vec<u8>)> {
+    query_payloads(db_path, ids).unwrap_or_default()
+}
+
+fn query_payloads(db_path: &Path, ids: &[u32]) -> Option<Vec<(u32, Vec<u8>)>> {
     let api = sqlite_api()?;
     let path_c = CString::new(db_path.to_str()?).ok()?;
     let mut db = std::ptr::null_mut();
@@ -251,28 +265,28 @@ fn read_launch_from_db(db_path: &Path, id: u32) -> Option<ToastLaunch> {
         (api.busy_timeout)(db_guard.db, BUSY_TIMEOUT_MS);
     }
     const SQL: &[u8] = b"SELECT Payload FROM Notification WHERE Id = ?1 AND Type = 'toast' LIMIT 1\0";
-    let mut stmt = std::ptr::null_mut();
-    // SAFETY: `SQL` is NUL-terminated static UTF-8; `stmt` is dropped before `db_guard`.
-    let rc = unsafe { (api.prepare_v2)(db_guard.db, SQL.as_ptr() as *const c_char, -1, &mut stmt, std::ptr::null_mut()) };
-    let stmt_guard = StmtGuard { api, stmt };
-    if rc != SQLITE_OK || stmt_guard.stmt.is_null() {
-        return None;
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let mut stmt = std::ptr::null_mut();
+        // SAFETY: `SQL` is NUL-terminated static UTF-8; `stmt` is dropped before `db_guard`.
+        let rc = unsafe { (api.prepare_v2)(db_guard.db, SQL.as_ptr() as *const c_char, -1, &mut stmt, std::ptr::null_mut()) };
+        let stmt_guard = StmtGuard { api, stmt };
+        if rc != SQLITE_OK || stmt_guard.stmt.is_null() {
+            return None;
+        }
+        // SAFETY: the statement is live; the blob is copied before the statement is stepped again or finalized.
+        unsafe {
+            if (api.bind_int64)(stmt_guard.stmt, 1, i64::from(id)) != SQLITE_OK || (api.step)(stmt_guard.stmt) != SQLITE_ROW {
+                continue;
+            }
+            let ptr = (api.column_blob)(stmt_guard.stmt, 0);
+            let len = (api.column_bytes)(stmt_guard.stmt, 0);
+            if !ptr.is_null() && len > 0 {
+                out.push((id, std::slice::from_raw_parts(ptr as *const u8, len as usize).to_vec()));
+            }
+        }
     }
-    unsafe {
-        if (api.bind_int64)(stmt_guard.stmt, 1, i64::from(id)) != SQLITE_OK {
-            return None;
-        }
-        if (api.step)(stmt_guard.stmt) != SQLITE_ROW {
-            return None;
-        }
-        let ptr = (api.column_blob)(stmt_guard.stmt, 0);
-        let len = (api.column_bytes)(stmt_guard.stmt, 0);
-        if ptr.is_null() || len <= 0 {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(ptr as *const u8, len as usize);
-        parse_toast_xml(bytes)
-    }
+    Some(out)
 }
 
 /// Reads the `<toast>` activation attributes for notification `id` from Windows' live `wpndatabase.db`.

@@ -19,6 +19,7 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
+use super::picture;
 use super::{Access, Fake, HR_NOT_FOUND, HintTimer, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, batch_refused, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, remove_burst_due, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
 
@@ -92,6 +93,7 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
             _ => Vec::new(),
         };
         let mut refused = false;
+        let mut pictures = picture::Cache::default();
         // (removing is off in the real mode unless asked for: nobody has seen Windows obey it for a program without identity)
         let removal_on = removal_enabled(fake, std::env::var(REMOVE_ENV).ok().as_deref());
         let mut removal = RemoveWatch::default();
@@ -111,7 +113,11 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
                     Some(f) => (Some(fake_snapshot(f, fake_list.as_deref().unwrap_or_default())), Instant::now(), false),
                     None => {
                         let before = dir.as_deref().map(db_stamp);
-                        let got = read(listener.as_ref());
+                        let mut got = read(listener.as_ref());
+                        // (inside the two stamps, so that a write of this look at the database counts as ours: issue 824)
+                        if let (Some(s), Some(d)) = (got.as_mut(), dir.as_deref()) {
+                            pictures.fill(&mut s.toasts, d);
+                        }
                         let after = dir.as_deref().map(db_stamp);
                         let finished = Instant::now();
                         let may_read = got.as_ref().is_some_and(|s| s.access.may_read());
@@ -379,7 +385,7 @@ fn read_toast(n: &UserNotification) -> Option<Toast> {
         })
         .unwrap_or_default();
     let (title, body) = super::toast_texts(texts)?;
-    Some(Toast { id, app_id, app, title, body, created })
+    Some(Toast { id, app_id, app, title, body, created, pictures: Vec::new() })
 }
 
 /// Whether a toast has at least one readable text element after trimming and `ms-resource:` lookup (issue 5189).

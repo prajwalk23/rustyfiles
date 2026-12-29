@@ -33,6 +33,7 @@ pub mod activate;
 pub mod hint;
 pub mod listener;
 pub mod mute;
+pub mod picture;
 mod restext;
 
 use std::fmt;
@@ -98,6 +99,8 @@ pub struct Toast {
     pub body: String,
     /// When it arrived: seconds since 1970-01-01, UTC. 0 when Windows did not say (the panel then shows no age: see [`age_of`]).
     pub created: i64,
+    /// Its preview, then (Snipping Tool) the earlier screenshots, newest first. Empty for a toast without a picture.
+    pub pictures: Vec<picture::Picture>,
 }
 
 impl fmt::Debug for Toast {
@@ -207,7 +210,7 @@ pub fn removal_enabled(fake: Option<Fake>, env: Option<&str>) -> bool {
 /// The invented list: three programs without an AppUserModelID (so a click starts nothing), a long title, a body of five lines, and
 /// ages of seconds, minutes, hours, a day and several days.
 pub fn fake_toasts(now: i64) -> Vec<Toast> {
-    let t = |id: u32, app: &str, title: &str, body: &str, age: i64| Toast { id, app_id: String::new(), app: app.into(), title: title.into(), body: body.into(), created: now - age };
+    let t = |id: u32, app: &str, title: &str, body: &str, age: i64| Toast { id, app_id: String::new(), app: app.into(), title: title.into(), body: body.into(), created: now - age, pictures: Vec::new() };
     vec![
         t(1001, "Deneme Posta", "Yeni ileti", "Toplantı yarın saat ikide.\nGündem ekte.", 20),
         t(1002, "Deneme Posta", "Başka bir ileti", "", 5 * 60 + 10),
@@ -724,7 +727,7 @@ mod tests {
     use super::*;
 
     fn toast(id: u32, app_id: &str, app: &str, created: i64) -> Toast {
-        Toast { id, app_id: app_id.into(), app: app.into(), title: format!("t{id}"), body: String::new(), created }
+        Toast { id, app_id: app_id.into(), app: app.into(), title: format!("t{id}"), body: String::new(), created, pictures: Vec::new() }
     }
 
     #[test]
@@ -814,7 +817,7 @@ mod tests {
 
     #[test]
     fn a_toast_never_shows_its_text_in_debug_output() {
-        let t = Toast { id: 7, app_id: "a".into(), app: "App".into(), title: "SECRET-TITLE".into(), body: "SECRET-BODY".into(), created: 0 };
+        let t = Toast { id: 7, app_id: "a".into(), app: "App".into(), title: "SECRET-TITLE".into(), body: "SECRET-BODY".into(), created: 0, pictures: Vec::new() };
         let shown = format!("{t:?} {:?}", Snapshot { access: Access::Granted, toasts: vec![t.clone()], remove_refused: false });
         assert!(!shown.contains("SECRET"), "{shown}");
         assert!(shown.contains("#7"));

@@ -1,5 +1,6 @@
 //! What the bell's panel says and measures, as pure functions (`notif_view.rs` puts them on the screen): the panel's height for what
-//! it shows, the words for the age of a notification and for a missing access, and how the keyboard cursor walks along the list.
+//! it shows, the words for the age of a notification and for a missing access, which cards a program's stack shows, and how the
+//! keyboard cursor walks along the list.
 //! The data side (grouping, order, the three-line clamp, the age, the difference between two polls) is `rf_win::toasts`.
 //!
 //! The words are passed a translator (`Words`), as in `cc_model.rs`, so a test can ask for both languages; every Turkish text used
@@ -7,7 +8,8 @@
 
 use std::collections::HashSet;
 
-use rf_win::toasts::{Access, Ago, Group, Toast};
+use rf_win::toasts::picture::Picture;
+use rf_win::toasts::{Access, Ago, Group, Toast, group_key};
 
 use super::cc_model::Words;
 
@@ -23,6 +25,13 @@ pub const GROUP_H: f32 = 32.0;
 /// up to three lines of text (16 each). It was 84, a row of three lines did not fit, and even one notification scrolled (Discord,
 /// 2026-11-23: "even with a single notification I have to scroll").
 pub const ITEM_H: f32 = 92.0;
+/// A card's picture, and the space above it.
+pub const PREVIEW_H: f32 = 150.0;
+pub const PREVIEW_GAP: f32 = 4.0;
+/// An earlier screenshot's card without its picture: its title's line, the padding and the ring.
+pub const SHOT_H: f32 = 40.0;
+/// What shows of each card lying under the top one of a stack (two at most).
+pub const EDGE_H: f32 = 6.0;
 /// The space between the header and the list, and between the rows of the list.
 pub const GAP: f32 = 4.0;
 const MIN_H: f32 = 190.0;
@@ -104,7 +113,8 @@ pub enum Content {
     NoAccess,
     /// "Bildirim yok".
     Empty,
-    List { groups: usize, items: usize },
+    /// Program headings, notification cards, earlier screenshots' cards, the pictures on them and the edges under closed stacks.
+    List { groups: usize, items: usize, shots: usize, previews: usize, edges: usize },
 }
 
 /// The window's height for what it shows: the header, the content as estimated, the padding; held between a small and a large size
@@ -113,17 +123,87 @@ pub fn height(c: Content) -> f32 {
     let body = match c {
         Content::Loading { items: 0 } | Content::Empty => 96.0,
         Content::NoAccess => 120.0,
-        // (a guess of two notifications to a program, until the list has come)
-        Content::Loading { items } => list(items.div_ceil(2), items),
-        Content::List { groups, items } => list(groups, items),
+        // (a guess of two notifications to a program, so one closed stack each, until the list has come)
+        Content::Loading { items } => list(items.div_ceil(2), items.div_ceil(2), 0) + items.div_ceil(2) as f32 * EDGE_H,
+        Content::List { groups, items, shots, previews, edges } => list(groups, items, shots) + previews as f32 * (PREVIEW_H + PREVIEW_GAP) + edges as f32 * EDGE_H,
     };
     (HEADER_H + GAP + body + 2.0 * PAD).clamp(MIN_H, MAX_H)
 }
 
-/// The list's height: the headings, the rows and the gaps between them all.
-fn list(groups: usize, items: usize) -> f32 {
-    let rows = groups + items;
-    groups as f32 * GROUP_H + items as f32 * ITEM_H + rows.saturating_sub(1) as f32 * GAP
+/// The list's height: the headings, the cards and the gaps between them all.
+fn list(groups: usize, items: usize, shots: usize) -> f32 {
+    let rows = groups + items + shots;
+    groups as f32 * GROUP_H + items as f32 * ITEM_H + shots as f32 * SHOT_H + rows.saturating_sub(1) as f32 * GAP
+}
+
+// ------------------------------------------------------------------ stacks
+
+/// One card of the list: notification `toast` itself (`shot` 0), or the earlier screenshot `Toast::pictures[shot]` it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub toast: usize,
+    pub shot: usize,
+}
+
+/// The cards of a program, newest first.
+pub fn cards(g: &Group, toasts: &[Toast]) -> Vec<Card> {
+    g.items.iter().flat_map(|&i| (0..toasts[i].pictures.len().max(1)).map(move |shot| Card { toast: i, shot })).collect()
+}
+
+/// Whether the user has opened this program's stack.
+pub fn is_open(g: &Group, toasts: &[Toast], open: &HashSet<String>) -> bool {
+    g.items.first().is_some_and(|&i| open.contains(&group_key(&toasts[i])))
+}
+
+/// The cards of a program that are drawn, and how many lie under the top one. A program with several is a stack until the user
+/// opens it: only its newest shows. `going`: a notification is on its way out; `gone`: it has finished leaving.
+pub fn shown(g: &Group, toasts: &[Toast], open: bool, going: impl Fn(u32) -> bool, gone: impl Fn(u32) -> bool) -> (Vec<Card>, usize) {
+    let mut all = cards(g, toasts);
+    let total = all.len();
+    // (a whole stack on its way out goes as one: the ones under the top do not show one after the other)
+    if !open && total > 1 && all.iter().all(|c| going(toasts[c.toast].id)) {
+        return if gone(toasts[all[0].toast].id) { (Vec::new(), 0) } else { (vec![all[0]], total - 1) };
+    }
+    all.retain(|c| !gone(toasts[c.toast].id));
+    if open || all.len() < 2 {
+        return (all, 0);
+    }
+    let under = all.len() - 1;
+    all.truncate(1);
+    (all, under)
+}
+
+/// The notifications the keyboard walks, in the order they are drawn (not those under a closed stack).
+pub fn order(groups: &[Group], toasts: &[Toast], open: &HashSet<String>) -> Vec<u32> {
+    groups.iter().flat_map(|g| shown(g, toasts, is_open(g, toasts, open), |_| false, |_| false).0).filter(|c| c.shot == 0).map(|c| toasts[c.toast].id).collect()
+}
+
+/// The cursor after the stacks changed: a notification that went under a stack's top hands the cursor to that top.
+pub fn cursor_on_top(groups: &[Group], toasts: &[Toast], order: &[u32], cursor: Option<u32>) -> Option<u32> {
+    let c = cursor?;
+    if order.contains(&c) {
+        return Some(c);
+    }
+    let top = groups.iter().find(|g| g.items.iter().any(|&i| toasts[i].id == c)).and_then(|g| g.items.first()).map(|&i| toasts[i].id);
+    top.or(Some(c))
+}
+
+/// What the list shows, counted. `has_picture`: whether a picture gets its place on the card (one that could not be read does not).
+pub fn content(groups: &[Group], toasts: &[Toast], open: &HashSet<String>, has_picture: impl Fn(&Picture) -> bool) -> Content {
+    let (mut items, mut shots, mut previews, mut edges) = (0, 0, 0, 0);
+    for g in groups {
+        let (cards, under) = shown(g, toasts, is_open(g, toasts, open), |_| false, |_| false);
+        edges += under.min(2);
+        for c in cards {
+            if c.shot == 0 {
+                items += 1;
+            } else {
+                shots += 1;
+            }
+            previews += usize::from(toasts[c.toast].pictures.get(c.shot).is_some_and(&has_picture));
+        }
+    }
+    Content::List { groups: groups.len(), items, shots, previews, edges }
 }
 
 // ------------------------------------------------------------------ words
@@ -174,13 +254,13 @@ pub fn step_cursor(order: &[u32], cursor: Option<u32>, down: bool) -> Option<u32
 }
 
 /// The position of the notification `id` among the children of the list's column (each program's heading is a child, then its
-/// notifications), for scrolling the cursor into view.
-pub fn child_index(groups: &[Group], toasts: &[Toast], id: u32) -> Option<usize> {
+/// cards; a closed stack is one child), for scrolling the cursor into view.
+pub fn child_index(groups: &[Group], toasts: &[Toast], open: &HashSet<String>, id: u32) -> Option<usize> {
     let mut at = 0;
     for g in groups {
         at += 1;
-        for &i in &g.items {
-            if toasts[i].id == id {
+        for c in shown(g, toasts, is_open(g, toasts, open), |_| false, |_| false).0 {
+            if c.shot == 0 && toasts[c.toast].id == id {
                 return Some(at);
             }
             at += 1;
@@ -232,7 +312,7 @@ mod tests {
     const EN: Words = Words { tr: tr_en, pct: |p| format!("{p}%") };
 
     fn toast(id: u32, app_id: &str, created: i64) -> Toast {
-        Toast { id, app_id: app_id.into(), app: app_id.into(), title: String::new(), body: String::new(), created }
+        Toast { id, app_id: app_id.into(), app: app_id.into(), title: String::new(), body: String::new(), created, pictures: Vec::new() }
     }
 
     #[test]
@@ -273,14 +353,17 @@ mod tests {
         assert_eq!(h(Content::Empty), h(Content::Loading { items: 0 }));
         assert!(h(Content::Empty) >= MIN_H);
         assert!(h(Content::NoAccess) >= h(Content::Empty));
-        assert!(h(Content::List { groups: 1, items: 1 }) > h(Content::Empty) - 1.0);
-        assert!(h(Content::List { groups: 2, items: 3 }) > h(Content::List { groups: 1, items: 1 }));
-        assert_eq!(h(Content::List { groups: 30, items: 90 }), MAX_H, "a long list scrolls inside the largest panel");
-        // the guess before the first reading is a list of that many
-        assert_eq!(h(Content::Loading { items: 4 }), h(Content::List { groups: 2, items: 4 }));
-        assert!(h(Content::List { groups: 3, items: 6 }) <= MAX_H);
+        let l = |groups, items| h(Content::List { groups, items, shots: 0, previews: 0, edges: 0 });
+        assert!(l(1, 1) > h(Content::Empty) - 1.0);
+        assert!(l(2, 3) > l(1, 1));
+        assert_eq!(l(30, 90), MAX_H, "a long list scrolls inside the largest panel");
+        // the guess before the first reading is a closed stack of two for each program
+        assert_eq!(h(Content::Loading { items: 4 }), h(Content::List { groups: 2, items: 2, shots: 0, previews: 0, edges: 2 }));
+        assert!(l(3, 6) <= MAX_H);
+        // a picture makes the panel taller
+        assert!(h(Content::List { groups: 1, items: 1, shots: 0, previews: 1, edges: 1 }) >= l(1, 1) + PREVIEW_H);
         // one notification of three lines fits without scrolling: header, gap, heading, gap, the row, the padding
-        assert!(h(Content::List { groups: 1, items: 1 }) >= HEADER_H + GAP + GROUP_H + GAP + (16.0 + 4.0 + 20.0 + 2.0 + 3.0 * 16.0) + 2.0 * PAD);
+        assert!(l(1, 1) >= HEADER_H + GAP + GROUP_H + GAP + (16.0 + 4.0 + 20.0 + 2.0 + 3.0 * 16.0) + 2.0 * PAD);
     }
 
     #[test]
@@ -301,10 +384,48 @@ mod tests {
         let list = vec![toast(1, "a", 100), toast(2, "b", 300), toast(3, "a", 200)];
         let g = group(&list);
         // b (300): heading, id 2. a: heading, id 3 (200), id 1 (100)
-        assert_eq!(child_index(&g, &list, 2), Some(1));
-        assert_eq!(child_index(&g, &list, 3), Some(3));
-        assert_eq!(child_index(&g, &list, 1), Some(4));
-        assert_eq!(child_index(&g, &list, 9), None);
+        let open: HashSet<String> = ["a".to_string()].into();
+        assert_eq!(child_index(&g, &list, &open, 2), Some(1));
+        assert_eq!(child_index(&g, &list, &open, 3), Some(3));
+        assert_eq!(child_index(&g, &list, &open, 1), Some(4));
+        assert_eq!(child_index(&g, &list, &open, 9), None);
+        assert_eq!(child_index(&g, &list, &HashSet::new(), 1), None, "under a closed stack");
+    }
+
+    #[test]
+    fn several_of_a_program_are_a_stack_until_it_is_opened() {
+        let list = vec![toast(1, "a", 100), toast(2, "a", 300), toast(3, "a", 200), toast(4, "b", 50)];
+        let g = group(&list);
+        let none = HashSet::new();
+        let open: HashSet<String> = ["a".to_string()].into();
+        let no = |_| false;
+        assert_eq!(shown(&g[0], &list, false, no, no), (vec![Card { toast: 1, shot: 0 }], 2));
+        assert_eq!(shown(&g[0], &list, true, no, no).0.len(), 3);
+        assert_eq!(shown(&g[1], &list, false, no, no), (vec![Card { toast: 3, shot: 0 }], 0), "one alone is no stack");
+        assert_eq!(order(&g, &list, &none), [2, 4]);
+        assert_eq!(order(&g, &list, &open), [2, 3, 1, 4]);
+        // closing the stack over the cursor leaves it on the top
+        assert_eq!(cursor_on_top(&g, &list, &[2, 4], Some(1)), Some(2));
+        assert_eq!(cursor_on_top(&g, &list, &[2, 4], Some(4)), Some(4));
+        // the top one removed: the next shows once it has gone
+        assert_eq!(shown(&g[0], &list, false, |id| id == 2, |id| id == 2), (vec![Card { toast: 2, shot: 0 }], 1));
+        // all of them removed: the top one leaves alone, then nothing
+        assert_eq!(shown(&g[0], &list, false, |_| true, no), (vec![Card { toast: 1, shot: 0 }], 2));
+        assert_eq!(shown(&g[0], &list, false, |_| true, |id| id == 2), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn a_notification_with_earlier_screenshots_is_a_stack_of_its_own() {
+        let picture = |created| Picture { path: std::path::PathBuf::from(format!("{created}.png")), created };
+        let mut t = toast(7, "snip", 100);
+        t.pictures = vec![picture(0), picture(90), picture(80), picture(70)];
+        let list = vec![t];
+        let g = group(&list);
+        assert_eq!(content(&g, &list, &HashSet::new(), |_| true), Content::List { groups: 1, items: 1, shots: 0, previews: 1, edges: 2 });
+        let open: HashSet<String> = ["snip".to_string()].into();
+        assert_eq!(content(&g, &list, &open, |_| true), Content::List { groups: 1, items: 1, shots: 3, previews: 4, edges: 0 });
+        assert_eq!(content(&g, &list, &open, |p| p.created == 0), Content::List { groups: 1, items: 1, shots: 3, previews: 1, edges: 0 });
+        assert_eq!(order(&g, &list, &open), [7], "the keyboard walks notifications, not their earlier screenshots");
     }
 
     #[test]

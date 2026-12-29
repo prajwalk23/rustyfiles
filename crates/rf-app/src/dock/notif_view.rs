@@ -10,6 +10,11 @@
 //! With no notification: "Bildirim yok". Without the user's permission for notification access: one line and a button to Windows'
 //! privacy page; the panel never asks for the permission itself.
 //!
+//! STACKS AND PICTURES. A program with several cards shows the newest one with the edges of the others under it; a click on it (or
+//! the "+2 more" of its heading) opens the stack. A notification with a picture shows it. Snipping Tool keeps only one
+//! notification, so that one carries the earlier screenshots of its folder (`rf_win::toasts::picture`), each a card of the stack;
+//! a click on one opens the file. The small pictures are made off the interface thread and dropped with the panel.
+//!
 //! WHAT RUNS, AND WHEN. Opening the panel starts one reader thread (`rf_win::toasts::listener::watch`) that reads the list at once and
 //! every 2 s (Windows' push event needs package identity: it is not available), and closing it ends the thread. The panel keeps the
 //! notifications' TEXTS only while it is open: hiding the window drops them, the pictures of the lists, and the keyboard cursor; what
@@ -23,12 +28,14 @@
 //! size on a spring (`rf_win::dock::grow::Resize`, in `grow_host.rs`), as it does when a notification arrives. With animations off
 //! (the app's setting, or Windows') both happen at once, as before.
 //!
-//! THE KEYBOARD. Up and Down walk the notifications, Enter starts the program of the one under the cursor, Delete removes it (when
-//! removing is offered), Escape closes, Tab visits the buttons.
+//! THE KEYBOARD. Up and Down walk the notifications, Enter opens the stack under the cursor or starts the program of the one there,
+//! Right and Left open and close its stack, Delete removes it (when removing is offered), Escape closes, Tab visits the buttons.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -40,13 +47,15 @@ use rf_win::dock::IconSource;
 use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::startapps;
+use rf_win::thumbs::Kind;
 use rf_win::toasts::listener::{self, Watch};
+use rf_win::toasts::picture::{self, Picture};
 use rf_win::toasts::{self, Access, Group, Snapshot, Toast};
 
 use super::cc_model::Words;
 use super::icons::{self, IconCache};
 use super::look::Env;
-use super::notif_model::{self, Content, GROUP_H};
+use super::notif_model::{self, Card, Content, EDGE_H, GROUP_H, PREVIEW_GAP, PREVIEW_H};
 use super::notif_state;
 use super::panel_parts::{self, Look};
 use crate::glass_watch::{self, PopupGlass};
@@ -69,6 +78,13 @@ fn icon_key(app_id: &str, px_size: u32) -> String {
     format!("n:{app_id}@{px_size}")
 }
 
+/// A card's picture: being made, made, or not to be had.
+enum Preview {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Failed,
+}
+
 pub struct NotifView {
     hwnd: isize,
     popup: Option<PopupGlass>,
@@ -88,6 +104,10 @@ pub struct NotifView {
     groups: Vec<Group>,
     /// The ids in the order they are drawn.
     order: Vec<u32>,
+    /// The programs whose stack the user has opened (`toasts::group_key`); closed again with the panel.
+    expanded: HashSet<String>,
+    /// The cards' pictures, by their file; dropped with the panel.
+    previews: HashMap<PathBuf, Preview>,
     /// The notification the keyboard is on.
     cursor: Option<u32>,
     scroll: ScrollHandle,
@@ -134,6 +154,8 @@ impl NotifView {
             snapshot: None,
             groups: Vec::new(),
             order: Vec::new(),
+            expanded: HashSet::new(),
+            previews: HashMap::new(),
             cursor: None,
             scroll: ScrollHandle::new(),
             icons: IconCache::default(),
@@ -160,7 +182,7 @@ impl NotifView {
             None => Content::Loading { items: notif_state::last_count(cx) },
             Some(s) if !s.access.may_read() => Content::NoAccess,
             Some(s) if s.toasts.is_empty() => Content::Empty,
-            Some(s) => Content::List { groups: self.groups.len(), items: s.toasts.len() },
+            Some(s) => notif_model::content(&self.groups, &s.toasts, &self.expanded, |p| !matches!(self.previews.get(&p.path), Some(Preview::Failed))),
         }
     }
 
@@ -196,6 +218,7 @@ impl NotifView {
         self.snapshot = None;
         self.groups.clear();
         self.order.clear();
+        self.expanded.clear();
         self.cursor = None;
         self.mute_busy = false;
         self.mute_gen = self.mute_gen.wrapping_add(1);
@@ -266,8 +289,11 @@ impl NotifView {
         self.snapshot = None;
         self.groups = Vec::new();
         self.order = Vec::new();
+        self.expanded = HashSet::new();
         self.cursor = None;
         self.leaving.clear();
+        let pictures = self.previews.drain().filter_map(|(_, p)| match p { Preview::Ready(i) => Some(i), _ => None }).collect();
+        super::tray_strip::retire(pictures, cx);
         self.mute_busy = false;
         self.mute_gen = self.mute_gen.wrapping_add(1);
         // keep only active groups' icons at the current scale (capped) and retire evicted pictures from GPUI's atlas
@@ -318,8 +344,20 @@ impl NotifView {
         let prev_ids: HashSet<u32> = self.snapshot.as_ref().map(|old| old.toasts.iter().map(|t| t.id).collect()).unwrap_or_default();
         let raw_groups = toasts::group(&snap.toasts);
         let groups = notif_model::keep_group_order(&prev_keys, &prev_ids, &snap.toasts, raw_groups);
-        let order = toasts::draw_order(&snap.toasts, &groups);
-        self.cursor = toasts::keep_cursor(&self.order, self.cursor, &order);
+        let order = notif_model::order(&groups, &snap.toasts, &self.expanded);
+        let cursor = notif_model::cursor_on_top(&groups, &snap.toasts, &order, self.cursor);
+        self.cursor = toasts::keep_cursor(&self.order, cursor, &order);
+        // (the pictures of notifications that are gone are let go)
+        let listed: HashSet<&Path> = snap.toasts.iter().flat_map(|t| t.pictures.iter().map(|p| p.path.as_path())).collect();
+        let mut old = Vec::new();
+        self.previews.retain(|path, p| {
+            let keep = listed.contains(path.as_path());
+            if !keep && let Preview::Ready(i) = p {
+                old.push(i.clone());
+            }
+            keep
+        });
+        super::tray_strip::retire(old, cx);
         notif_state::told_by_panel(snap.access, snap.toasts.len(), cx);
         // (a notification that left and is no longer listed is done with)
         self.leaving.retain(|(id, _, _)| snap.toasts.iter().any(|t| t.id == *id));
@@ -351,6 +389,9 @@ impl NotifView {
         }
         let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
         let remove_after = self.can_remove();
+        if remove_after {
+            picture::dismissed(&app.id);
+        }
         self.closing = true;
         cx.background_executor()
             .spawn(async move {
@@ -377,6 +418,84 @@ impl NotifView {
     fn remove(&mut self, id: u32, cx: &mut Context<Self>) {
         if self.live_now() && self.can_remove() && !self.is_leaving(id) {
             self.leave(vec![id], Gone::One(id), cx);
+        }
+    }
+
+    /// Opens or closes a program's stack.
+    fn set_open(&mut self, key: String, open: bool, cx: &mut Context<Self>) {
+        if !self.live_now() {
+            return;
+        }
+        let changed = if open { self.expanded.insert(key) } else { self.expanded.remove(&key) };
+        if !changed {
+            return;
+        }
+        if let Some(s) = &self.snapshot {
+            let order = notif_model::order(&self.groups, &s.toasts, &self.expanded);
+            let cursor = notif_model::cursor_on_top(&self.groups, &s.toasts, &order, self.cursor);
+            self.cursor = toasts::keep_cursor(&self.order, cursor, &order);
+            self.order = order;
+        }
+        self.refit(cx);
+        cx.notify();
+    }
+
+    /// The key of the stack the keyboard's notification is in, and whether it is open. `None` when its program has no stack.
+    fn cursor_stack(&self) -> Option<(String, bool)> {
+        let (s, id) = (self.snapshot.as_ref()?, self.cursor?);
+        let g = self.groups.iter().find(|g| g.items.iter().any(|&i| s.toasts[i].id == id))?;
+        if notif_model::cards(g, &s.toasts).len() < 2 {
+            return None;
+        }
+        Some((toasts::group_key(&s.toasts[g.items[0]]), notif_model::is_open(g, &s.toasts, &self.expanded)))
+    }
+
+    /// Opens an earlier screenshot (its notification is not touched) and puts the panel away.
+    fn open_shot(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.live_now() {
+            return;
+        }
+        self.closing = true;
+        rf_win::look::win::allow_any_foreground();
+        std::thread::spawn(move || panel_parts::open_now("notifications: a screenshot could not be opened", move || rf_win::shell::open(&path)));
+        cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
+    }
+
+    /// Makes a card's small picture off the interface thread.
+    fn load_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.previews.contains_key(&path) {
+            return;
+        }
+        self.previews.insert(path.clone(), Preview::Loading);
+        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let side = ((WIDTH - 2.0 * notif_model::PAD - 24.0) * scale.max(1.0)).ceil() as u32;
+        cx.spawn(async move |this, cx| {
+            let file = path.clone();
+            let image = cx.background_executor().spawn(async move { preview_of(&file, side) }).await;
+            let _ = this.update(cx, |me, cx| {
+                // (hidden or gone meanwhile: the picture is dropped)
+                let Some(slot) = me.previews.get_mut(&path) else { return };
+                match image {
+                    Some(i) => *slot = Preview::Ready(i),
+                    None => {
+                        *slot = Preview::Failed;
+                        me.refit(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The box of a card's picture: kept while the picture is being made, so the list does not jump; none when it cannot be had.
+    fn preview_box(&self, p: Option<&Picture>, look: &Look) -> Option<AnyElement> {
+        let p = p?;
+        let frame = div().w_full().h(px(PREVIEW_H)).mt(px(PREVIEW_GAP)).flex_shrink_0().rounded(px(6.)).overflow_hidden();
+        match self.previews.get(&p.path) {
+            Some(Preview::Failed) => None,
+            Some(Preview::Ready(i)) => Some(frame.child(gpui::img(i.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element()),
+            _ => Some(frame.bg(look.pal.placeholder_fill().hsla()).into_any_element()),
         }
     }
 
@@ -412,8 +531,9 @@ impl NotifView {
 
     fn clear_all(&mut self, cx: &mut Context<Self>) {
         if self.live_now() && self.can_remove() {
-            // (in the order they are drawn: from the top down)
-            let ids: Vec<u32> = self.order.iter().copied().filter(|id| !self.is_leaving(*id)).collect();
+            let Some(s) = &self.snapshot else { return };
+            // (from the top down, those under a closed stack included)
+            let ids: Vec<u32> = toasts::draw_order(&s.toasts, &self.groups).into_iter().filter(|id| !self.is_leaving(*id)).collect();
             self.leave(ids, Gone::All, cx);
         }
     }
@@ -444,6 +564,9 @@ impl NotifView {
                 }
             }
         };
+        if let Some(s) = &self.snapshot {
+            s.toasts.iter().filter(|t| ids.contains(&t.id)).for_each(|t| picture::dismissed(&t.app_id));
+        }
         if !crate::settings::animations() || ids.is_empty() {
             ask(self);
             return;
@@ -494,7 +617,7 @@ impl NotifView {
         let Some(next) = notif_model::step_cursor(&self.order, self.cursor, down) else { return };
         self.cursor = Some(next);
         if let Some(s) = &self.snapshot
-            && let Some(child) = notif_model::child_index(&self.groups, &s.toasts, next)
+            && let Some(child) = notif_model::child_index(&self.groups, &s.toasts, &self.expanded, next)
         {
             self.scroll.scroll_to_item(child);
         }
@@ -550,7 +673,8 @@ impl NotifView {
 
     /// `removable` comes from the snapshot being drawn (which `render` has taken out of `self` for the drawing: asking `self` here would
     /// always say no and the x would never be drawn).
-    fn render_item(&self, t: &Toast, removable: bool, (now, today): (i64, i64), look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+    /// `stack` is the key of the closed stack this card is the top of: a click then opens it instead of the program.
+    fn render_item(&self, t: &Toast, stack: Option<String>, removable: bool, (now, today): (i64, i64), look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
         let id = t.id;
         let selected = self.cursor == Some(id);
         let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
@@ -596,10 +720,48 @@ impl NotifView {
                             .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.title.clone()))
                             .child(div().flex_shrink_0().text_xs().text_color(secondary).child(when)),
                     )
-                    .when(!body.is_empty(), |d| d.child(div().w_full().line_clamp(3).text_ellipsis().text_xs().text_color(secondary).child(body))),
+                    .when(!body.is_empty(), |d| d.child(div().w_full().line_clamp(3).text_ellipsis().text_xs().text_color(secondary).child(body)))
+                    .children(self.preview_box(t.pictures.first(), look)),
             )
             .when(removable, |d| d.child(div().flex_shrink_0().opacity(if selected { 1.0 } else { 0.0 }).group_hover("notif-row", |s| s.opacity(1.0)).child(x)))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_app(id, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| match &stack {
+                Some(key) => this.set_open(key.clone(), true, cx),
+                None => this.open_app(id, cx),
+            }))
+            .into_any_element()
+    }
+
+    /// An earlier screenshot of a notification: its file's name, its age and its picture.
+    fn render_shot(&self, id: u32, shot: usize, p: &Picture, (now, today): (i64, i64), look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+        let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
+        let secondary = look.pal.text_secondary().hsla();
+        let name = p.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let when = toasts::age_of(p.created, now, today, || toasts::local_day(p.created)).map(|age| notif_model::time_text(age, &self.date_text(p.created), words)).unwrap_or_default();
+        let (alpha, slide, _, _) = self.leave_state(id, Instant::now());
+        let path = p.path.clone();
+        v_flex()
+            .id(("notif-shot", id as usize * picture::SHOTS_MAX + shot))
+            .w_full()
+            .flex_shrink_0()
+            .when(alpha < 1.0 || slide > 0.0, |d| d.relative().left(px(slide)).opacity(alpha))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(10.))
+            .border_2()
+            .border_color(transparent_black())
+            .bg(look.pal.field_fill().hsla())
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_baseline()
+                    .child(div().flex_1().min_w_0().truncate().text_xs().child(name))
+                    .child(div().flex_shrink_0().text_xs().text_color(secondary).child(when)),
+            )
+            .children(self.preview_box(Some(p), look))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_shot(path.clone(), cx)))
             .into_any_element()
     }
 
@@ -610,15 +772,23 @@ impl NotifView {
         let mut column = v_flex().id("notif-list").w_full().flex_1().min_h_0().gap(px(notif_model::GAP)).overflow_y_scroll().track_scroll(&self.scroll);
         let at = Instant::now();
         for (gi, g) in groups.iter().enumerate() {
-            let visible_items: Vec<usize> = g.items.iter().copied().filter(|&i| !self.leave_state(snap.toasts[i].id, at).3).collect();
-            if visible_items.is_empty() {
+            let open = notif_model::is_open(g, &snap.toasts, &self.expanded);
+            let (cards, under) = notif_model::shown(g, &snap.toasts, open, |id| self.is_leaving(id), |id| self.leave_state(id, at).3);
+            if cards.is_empty() {
                 continue;
             }
+            for c in &cards {
+                if let Some(p) = snap.toasts[c.toast].pictures.get(c.shot) {
+                    self.load_preview(p.path.clone(), cx);
+                }
+            }
+            let key = toasts::group_key(&snap.toasts[g.items[0]]);
+            let stackable = under > 0 || (open && cards.len() > 1);
             let name = if g.app.trim().is_empty() { notif_model::unknown_app(words).to_string() } else { g.app.clone() };
             let picture = self.picture(&g.app_id, &name, look, cx);
             let group_ids: Vec<u32> = g.items.iter().map(|&i| snap.toasts[i].id).collect();
             // (a program's heading goes with the last of its notifications)
-            let heading = visible_items.iter().map(|&i| self.leave_state(snap.toasts[i].id, at).0).fold(0.0f32, f32::max);
+            let heading = cards.iter().map(|c| self.leave_state(snap.toasts[c.toast].id, at).0).fold(0.0f32, f32::max);
             let group_x = panel_parts::round_button(("notif-group-x", gi), L::X, X_SIZE, look, None, Some(t!("Bu uygulamanın bildirimlerini temizle")), true)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -637,13 +807,61 @@ impl NotifView {
                     .items_center()
                     .child(picture)
                     .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(secondary).child(name))
+                    .when(stackable, |d| d.child(self.render_toggle(gi, key.clone(), open, under, look, cx)))
                     .when(removable, |d| d.child(div().flex_shrink_0().opacity(0.0).group_hover("notif-group-head", |s| s.opacity(1.0)).child(group_x))),
             );
-            for i in visible_items {
-                column = column.child(self.render_item(&snap.toasts[i], removable, (now, today), look, words, cx));
+            for Card { toast, shot } in cards {
+                let t = &snap.toasts[toast];
+                let card = match t.pictures.get(shot).filter(|_| shot > 0) {
+                    Some(p) => self.render_shot(t.id, shot, p, (now, today), look, words, cx),
+                    None => self.render_item(t, (under > 0).then(|| key.clone()), removable, (now, today), look, words, cx),
+                };
+                if under == 0 {
+                    column = column.child(card);
+                    continue;
+                }
+                // the edges of the cards under the top one, each narrower than the one above it
+                let alpha = self.leave_state(t.id, at).0;
+                let line = secondary.opacity(0.35);
+                column = column.child(v_flex().w_full().flex_shrink_0().child(card).children((0..under.min(2)).map(|k| {
+                    div()
+                        .h(px(EDGE_H))
+                        .mx(px(10. * (k + 1) as f32))
+                        .flex_shrink_0()
+                        .rounded_b(px(8.))
+                        .border_b_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(line)
+                        .bg(look.pal.field_fill().hsla())
+                        .opacity(alpha * (1.0 - 0.3 * k as f32))
+                })));
             }
         }
         column.into_any_element()
+    }
+
+    /// The button of a stack's heading: how many lie under the top card, or closing it again.
+    fn render_toggle(&self, gi: usize, key: String, open: bool, under: usize, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
+        let label = if open { t!("Daha az").to_string() } else { t!("+{n} daha").replace("{n}", &under.to_string()) };
+        h_flex()
+            .id(("notif-stack-toggle", gi))
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(4.))
+            .flex_shrink_0()
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(look.pal.text_secondary().hsla())
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .child(label)
+            .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_open(key.clone(), !open, cx)))
+            .into_any_element()
     }
 
     fn render_header(&self, look: &Look, show_clear: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -827,7 +1045,16 @@ impl Render for NotifView {
                 "enter" => {
                     if let Some(id) = this.cursor {
                         cx.stop_propagation();
-                        this.open_app(id, cx);
+                        match this.cursor_stack() {
+                            Some((key, false)) => this.set_open(key, true, cx),
+                            _ => this.open_app(id, cx),
+                        }
+                    }
+                }
+                "right" | "left" => {
+                    if let Some((key, _)) = this.cursor_stack() {
+                        cx.stop_propagation();
+                        this.set_open(key, ev.keystroke.key == "right", cx);
                     }
                 }
                 "delete" | "backspace" => {
@@ -844,6 +1071,17 @@ impl Render for NotifView {
             })
             .into_any_element()
     }
+}
+
+/// A picture's small copy, at most `side` pixels on its longer side. Blocking: never on the interface thread.
+fn preview_of(path: &Path, side: u32) -> Option<Arc<RenderImage>> {
+    let b = rf_win::thumbs::get_image(path, side, Kind::ThumbnailOnly).ok()?;
+    let mut buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
+    // (Windows may hand over more pixels than asked)
+    if buf.width().max(buf.height()) > side {
+        buf = image::DynamicImage::ImageRgba8(buf).thumbnail(side, side).to_rgba8();
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 /// The window to bring forward for a notification of `app_id`: the first (frontmost) window of the running app with that id.

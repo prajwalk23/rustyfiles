@@ -15016,7 +15016,7 @@ impl Render for Workspace {
                     .on_click(move |_, _, cx| {
                         if star {
                             std::thread::spawn(|| {
-                                let _ = rf_win::shell::open(std::path::Path::new(crate::installer::REPO));
+                                let _ = rf_win::shell::open(std::path::Path::new(crate::settings_view::REPO_URL));
                             });
                         }
                         crate::settings::update(cx, crate::suggest::star_answered);

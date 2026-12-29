@@ -4008,9 +4008,9 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
     use crate::installer::State;
     let store = matches!(crate::installer::state(), State::StoreUpdate);
     let (title, detail, pct, ready) = match crate::installer::state() {
-        State::Downloading(v, pct) => (t!("rustyfiles {v} indiriliyor").replace("{v}", &v), crate::i18n::pct(pct as f32), Some(pct), false),
-        State::Preparing(v) => (t!("rustyfiles {v} hazırlanıyor").replace("{v}", &v), t!("Hazırlanıyor…").to_string(), None, false),
-        State::Ready(v) => (t!("rustyfiles {v} hazır").replace("{v}", &v), t!("Yeniden başlatınca kurulur").to_string(), None, true),
+        State::Downloading(v, pct) => (t!("rustyfiles {v} indiriliyor").replace("{v}", &crate::installer::shown_version(&v)), crate::i18n::pct(pct as f32), Some(pct), false),
+        State::Preparing(v) => (t!("rustyfiles {v} hazırlanıyor").replace("{v}", &crate::installer::shown_version(&v)), t!("Hazırlanıyor…").to_string(), None, false),
+        State::Ready(v) => (t!("rustyfiles {v} hazır").replace("{v}", &crate::installer::shown_version(&v)), t!("Yeniden başlatınca kurulur").to_string(), None, true),
         // (the Store edition: told here too; its button opens the Store page instead of restarting)
         State::StoreUpdate => (t!("Microsoft Store'da yeni sürüm var.").to_string(), String::new(), None, true),
         _ => return None,
@@ -4084,10 +4084,11 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
     // an important fix (see `installer::IMPORTANT_MARK`): said so, in the danger colour, with a warning sign
     let important = crate::installer::is_important(&v);
     let (edge, sign) = if important { (p.danger, L::TriangleAlert) } else { (p.accent, L::RefreshCw) };
+    let shown = crate::installer::shown_version(&v);
     let (title, line) = if important {
-        (t!("Önemli güncelleme: rustyfiles {v}").replace("{v}", &v), t!("Önemli düzeltmeler içeriyor. Şimdi yeniden başlatın.").to_string())
+        (t!("Önemli güncelleme: rustyfiles {v}").replace("{v}", &shown), t!("Önemli düzeltmeler içeriyor. Şimdi yeniden başlatın.").to_string())
     } else {
-        (t!("rustyfiles {v} hazır").replace("{v}", &v), t!("Yeniden başlatınca kurulur").to_string())
+        (t!("rustyfiles {v} hazır").replace("{v}", &shown), t!("Yeniden başlatınca kurulur").to_string())
     };
     Some(
         div()

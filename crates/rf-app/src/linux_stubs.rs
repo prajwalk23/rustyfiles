@@ -399,7 +399,7 @@ pub mod update_splash {
 pub mod installer {
     use gpui::*;
     pub const APP_ID: &str = "com.rustyfiles.linux";
-    pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+    pub const REPO: &str = "https://github.com/prajwalk23/rustyfiles";
     pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
     pub const IMPORTANT_MARK: &str = "<!-- rustyfiles: important -->";
     pub fn window_app_id() -> &'static str { APP_ID }
@@ -427,6 +427,7 @@ pub mod installer {
     pub fn set_update_channel(_channel: crate::settings::UpdateChannel) {}
     pub fn is_beta(_version: &str) -> bool { false }
     pub fn is_important(_version: &str) -> bool { false }
+    pub fn shown_version(version: &str) -> String { version.to_string() }
     pub fn ready_since() -> Option<std::time::Instant> { None }
     pub fn busy() -> bool { false }
     pub async fn redraw_while_busy(_cx: &mut AsyncApp) {}

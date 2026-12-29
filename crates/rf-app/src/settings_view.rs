@@ -9592,11 +9592,11 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Idle => t!("Güncellemeler GitHub'dan gelir.").to_string(),
         State::Checking => t!("Denetleniyor…").to_string(),
         State::UpToDate => t!("rustyfiles güncel.").to_string(),
-        State::Available(v) => format!("{} {v}", t!("Yeni sürüm var:")),
+        State::Available(v) => format!("{} {}", t!("Yeni sürüm var:"), crate::installer::shown_version(v)),
         // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
-        State::Downloading(v, pct) => format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32)),
-        State::Preparing(v) => format!("{} {v}", t!("Hazırlanıyor:")),
-        State::Ready(v) => format!("{} {v}. {}", t!("İndirildi:"), t!("Yeniden başlatınca uygulanır.")),
+        State::Downloading(v, pct) => format!("{} {} · {}", t!("İndiriliyor:"), crate::installer::shown_version(v), crate::i18n::pct(*pct as f32)),
+        State::Preparing(v) => format!("{} {}", t!("Hazırlanıyor:"), crate::installer::shown_version(v)),
+        State::Ready(v) => format!("{} {}. {}", t!("İndirildi:"), crate::installer::shown_version(v), t!("Yeniden başlatınca uygulanır.")),
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
     let control = match state {
@@ -9734,7 +9734,7 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
-const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
+pub(crate) const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
 const SITE_URL: &str = "https://rustyfiles.com";
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
 pub(crate) const SOURCEFORGE_REVIEW_URL: &str = "https://sourceforge.net/projects/rustyfiles/reviews/";
@@ -9789,7 +9789,7 @@ fn query_value(v: &str) -> String {
     }
     out
 }
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const RELEASES_URL: &str = "https://github.com/prajwalk23/rustyfiles/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -9967,7 +9967,7 @@ fn skipped_update_card(p: &Palette, s: &Settings) -> AnyElement {
         None => div().into_any_element(),
     };
     let desc = match &s.dismissed_update {
-        Some(v) => t!("{v} sürümünü atladınız: bu sürüm için güncelleme bildirimi gösterilmez.").replace("{v}", v),
+        Some(v) => t!("{v} sürümünü atladınız: bu sürüm için güncelleme bildirimi gösterilmez.").replace("{v}", &crate::installer::shown_version(v)),
         None => t!("Atlanan bir sürüm yok.").to_string(),
     };
     card(p, L::SkipForward, t!("Atlanan sürüm"), Some(desc.as_str()), control)

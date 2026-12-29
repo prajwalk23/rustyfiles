@@ -27,6 +27,21 @@ CI (on pull requests and by hand, not on pushes to `main`) runs more than AGENTS
 of `rf-linux` on Linux, `cargo-deny`, an ARM64 release build that includes `rf-shellguard`, `rf-elevate` and
 `rf-launcher`, and a Linux `cargo check -p rf-app` that does not fail the run.
 
+## Releases (this fork)
+
+For every new release, change only the fourth number of the version, `x.x.x.N`: after `1.3.5` comes `1.3.5.1`, then
+`1.3.5.2`. Leave the first three numbers alone unless the user asks to change them.
+
+- The release is the git tag: `git tag v1.3.5.1`, then push the tag. `Cargo.toml` stays at three numbers (Cargo refuses four).
+- Velopack refuses four numbers too, so `.github/workflows/release.yml` packs `v1.3.5.1` as `1.3.6001`
+  (`(third + 1) * 1000 + fourth`) and `shown_version` in `crates/rf-app/src/installer.rs` turns it back for display. Change
+  the two together.
+- The fourth number goes from 1 to 999.
+- Every later tag needs a fourth number, also after the first three change: a plain `v1.3.6` ranks below `v1.3.5.1`, and
+  installed copies would not take it.
+- Updates and release links point at `prajwalk23/rustyfiles` (`REPO` and `NIGHTLY_REPO` in `installer.rs`, `RELEASES_URL`,
+  `NOTES_URL`). Keep them there.
+
 ## Architecture
 
 **One program, many modes.** `crates/rf-app/src/main.rs` only calls `rf_app::main()` in `lib.rs`, which looks at the first

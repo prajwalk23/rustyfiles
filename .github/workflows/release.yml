@@ -91,9 +91,20 @@ jobs:
       - name: Version
         id: v
         shell: pwsh
+        # (a tag with four numbers, v1.3.5.2, is packed as 1.3.6002, since Velopack takes three only; shown_version in
+        # installer.rs turns it back. name: as tagged. files: the crate's version, which the program files carry)
         run: |
           $v = '${{ github.ref_name }}'.TrimStart('v')
+          $name = $v
+          $files = $v
+          if ($v -match '^(\d+)\.(\d+)\.(\d+)\.(\d+)(-.*)?$') {
+            if ([int]$Matches[4] -lt 1 -or [int]$Matches[4] -gt 999) { throw "the fourth number is 1 to 999: $v" }
+            $files = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+            $v = "$($Matches[1]).$($Matches[2]).$(([int]$Matches[3] + 1) * 1000 + [int]$Matches[4])$($Matches[5])"
+          }
           "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
+          "name=$name" | Out-File -Append $env:GITHUB_OUTPUT
+          "files=$files" | Out-File -Append $env:GITHUB_OUTPUT
           "pre=$(if ($v.Contains('-')) { 'true' } else { 'false' })" | Out-File -Append $env:GITHUB_OUTPUT
       # The program files are signed BEFORE packing: Velopack puts them into Setup.exe, the portable zip and the update packages, so
       # what gets installed is signed. One request for both architectures (.signpath/binaries.xml).
@@ -123,7 +134,7 @@ jobs:
           artifact-configuration-slug: binaries
           github-artifact-id: ${{ steps.unsigned-binaries.outputs.artifact-id }}
           parameters: |
-            version: ${{ toJSON(steps.v.outputs.version) }}
+            version: ${{ toJSON(steps.v.outputs.files) }}
           wait-for-completion: true
           # (the maintainer approves each request by hand: a few hours of room)
           wait-for-completion-timeout-in-seconds: 21600
@@ -211,7 +222,7 @@ jobs:
           }
       - name: Publish
         if: steps.v.outputs.pre != 'true'
-        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles ${{ steps.v.outputs.name }}" --tag ${{ github.ref_name }}
       - name: Publish (beta)
         if: steps.v.outputs.pre == 'true'
         shell: pwsh
@@ -220,7 +231,7 @@ jobs:
         # Uploaded as a DRAFT, then made public and marked pre-release in ONE call: there is no moment at which a beta is a public
         # ordinary release that an installed copy could take.
         run: |
-          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "rustyfiles ${{ steps.v.outputs.name }}" --tag ${{ github.ref_name }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release edit ${{ github.ref_name }} --repo ${{ github.repository }} --draft=false --prerelease
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

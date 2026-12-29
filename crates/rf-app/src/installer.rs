@@ -12,10 +12,11 @@ use velopack::sources::{GithubSource, UpdateSource};
 use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+/// This fork's releases: an update from the original repository would replace the fork's build.
+pub const REPO: &str = "https://github.com/prajwalk23/rustyfiles";
 /// Where the nightly builds are published. A repository of their own: an installed copy reads only the ten newest releases of
 /// [`REPO`], so a build a day there would push the stable release out of that list (and be announced everywhere a release is).
-const NIGHTLY_REPO: &str = "https://github.com/gelenmedya/rustyfiles-nightly";
+const NIGHTLY_REPO: &str = "https://github.com/prajwalk23/rustyfiles-nightly";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -199,11 +200,23 @@ pub fn is_important(version: &str) -> bool {
     IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(version)
 }
 
-/// "0.8.7", "v0.8.7", "0.8.7-beta.1" as numbers (a pre-release counts as its version).
-fn version_parts(s: &str) -> Option<(u64, u64, u64)> {
-    let core = s.trim().trim_start_matches('v').split(['-', '+']).next()?;
+/// The version as it is shown. A release tagged "1.3.5.2" is packed as "1.3.6002", since Cargo and Velopack know three numbers
+/// only: the third is then (third + 1) * 1000 + fourth (release.yml does that sum). Anything else comes back unchanged. Pure.
+pub fn shown_version(version: &str) -> String {
+    let (core, rest) = version.split_at(version.find(['-', '+']).unwrap_or(version.len()));
+    let mut parts = core.split('.');
+    match (parts.next(), parts.next(), parts.next().and_then(|p| p.parse::<u64>().ok()), parts.next()) {
+        (Some(major), Some(minor), Some(packed), None) if packed >= 1000 => format!("{major}.{minor}.{}.{}{rest}", packed / 1000 - 1, packed % 1000),
+        _ => version.to_string(),
+    }
+}
+
+/// "0.8.7", "v0.8.7", "0.8.7-beta.1", "1.3.5.2" and its packed "1.3.6002" as numbers (a pre-release counts as its version).
+fn version_parts(s: &str) -> Option<(u64, u64, u64, u64)> {
+    let shown = shown_version(s.trim());
+    let core = shown.trim_start_matches('v').split(['-', '+']).next()?;
     let mut it = core.split('.').map(|x| x.parse::<u64>().ok());
-    Some((it.next()??, it.next()??, it.next()??))
+    Some((it.next()??, it.next()??, it.next()??, it.next().unwrap_or(Some(0))?))
 }
 
 /// Whether one of `releases` (tag, notes) newer than `current` and not newer than `target` carries [`IMPORTANT_MARK`]: a copy that
@@ -449,7 +462,7 @@ where
 
 pub fn version() -> String {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| manager().map(|m| m.get_current_version_as_string()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())).clone()
+    V.get_or_init(|| shown_version(&manager().map(|m| m.get_current_version_as_string()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()))).clone()
 }
 
 /// Whether the difference packages between the installed version and the newest one are less to download than the full package.
@@ -1301,14 +1314,27 @@ mod start_apply_tests {
 
 #[cfg(test)]
 mod important_tests {
-    use super::{IMPORTANT_MARK, any_important, version_parts};
+    use super::{IMPORTANT_MARK, any_important, newer_than_waiting, shown_version, version_parts};
 
     #[test]
     fn versions_are_read_as_numbers() {
-        assert_eq!(version_parts("v0.8.7"), Some((0, 8, 7)));
-        assert_eq!(version_parts("0.10.0-beta.2"), Some((0, 10, 0)));
+        assert_eq!(version_parts("v0.8.7"), Some((0, 8, 7, 0)));
+        assert_eq!(version_parts("0.10.0-beta.2"), Some((0, 10, 0, 0)));
         assert_eq!(version_parts("0.8"), None);
         assert!(version_parts("0.10.0") > version_parts("0.9.12"), "numbers, not text");
+    }
+
+    #[test]
+    fn a_fourth_number_is_read_from_the_tag_and_from_the_packed_form() {
+        assert_eq!(shown_version("1.3.6002"), "1.3.5.2");
+        assert_eq!(shown_version("1.4.1001-beta.1"), "1.4.0.1-beta.1");
+        assert_eq!(shown_version("1.3.5"), "1.3.5");
+        assert_eq!(version_parts("v1.3.5.2"), Some((1, 3, 5, 2)));
+        assert_eq!(version_parts("1.3.6002"), Some((1, 3, 5, 2)));
+        assert!(newer_than_waiting("1.3.6001", "1.3.5") && newer_than_waiting("1.3.6010", "1.3.6002"));
+        let marked = vec![("v1.3.5.2".to_string(), IMPORTANT_MARK.to_string())];
+        assert!(any_important(&marked, "1.3.5.1", "1.3.6002"));
+        assert!(!any_important(&marked, "1.3.5.2", "1.3.6003"));
     }
 
     #[test]

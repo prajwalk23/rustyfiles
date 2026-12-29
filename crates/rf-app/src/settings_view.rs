@@ -9577,20 +9577,6 @@ pub(crate) fn open_url(url: &'static str) {
     });
 }
 
-/// The update channel's list: on Updates, and mirrored on the Overview's tile (design 4.10), so both write it the same way.
-pub(crate) fn update_channel_control(p: &Palette, s: &Settings) -> AnyElement {
-    dropdown("update-channel", p, s.beta_updates, update_channels(), |s, v| s.beta_updates = v)
-}
-
-/// The update channels as the list names them.
-pub(crate) fn update_channels() -> Vec<(crate::settings::UpdateChannel, String)> {
-    vec![
-        (crate::settings::UpdateChannel::Stable, t!("Kararlı (Stable)").into()),
-        (crate::settings::UpdateChannel::Canary, "Canary".into()),
-        (crate::settings::UpdateChannel::Nightly, "Nightly".into()),
-    ]
-}
-
 /// Update status and the button that fits it (Settings → About).
 fn update_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::installer::State;
@@ -9721,8 +9707,6 @@ fn glow(c: Hsla, alpha: f32) -> Div {
 pub(crate) const STORE_PAGE: &str = "ms-windows-store://pdp/?ProductId=9N240DPGLG00";
 
 pub(crate) fn check_updates_now(cx: &mut App) {
-    // (the beta switch as it is now: the check itself runs off this thread)
-    crate::installer::set_update_channel(cx.global::<Settings>().beta_updates);
     let download = cx.global::<Settings>().auto_update;
     cx.spawn(async move |cx| {
         let run = cx.background_executor().spawn(async move { crate::installer::check(download) });
@@ -9924,17 +9908,6 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             t!("Güncellemeleri kendiliğinden denetle ve indir"),
             Some(t!("Arka planda denetlenir ve indirilir; bir sonraki açılışta uygulanır.")),
             sw("auto-upd", p, s.auto_update, |s, v| s.auto_update = v),
-        ),
-        card(
-            p,
-            L::Sparkles,
-            t!("Güncelleme kanalı"),
-            Some(if crate::installer::is_beta(env!("CARGO_PKG_VERSION")) && s.beta_updates == crate::settings::UpdateChannel::Stable {
-                t!("Bu kopya bir test sürümüdür: kanal Kararlı olsa da kendi kanalının sonraki sürümlerini alır, kararlı sürüm çıkınca ona geçer.")
-            } else {
-                t!("Kararlı yalnızca yayınlanan sürümleri alır, Canary betaları da, Nightly günlük yapıları da (bozulabilirler). Kararlı'ya dönünce, bir sonraki kararlı sürüm çıkana kadar şimdiki kanalın güncellemeleri gelmeye devam eder.")
-            }),
-            update_channel_control(p, &s),
         ),
         ]
     };
@@ -10271,7 +10244,6 @@ fn program_key_name(key: &str) -> &'static str {
         "dock_task_manager_program" => t!("Dock'ta Görev Yöneticisi"),
         "state_api" => t!("Betikler açık klasörleri okuyabilsin"),
         k if crate::settings_transfer::FOLDER_KEYS.contains(&k) => t!("Başka bir bilgisayardaki klasörler"),
-        "beta_updates" => t!("Güncelleme kanalı"),
         _ => t!("Kurulu tema"),
     }
 }

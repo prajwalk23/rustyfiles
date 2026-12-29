@@ -424,8 +424,6 @@ pub mod installer {
     pub fn version() -> String { env!("CARGO_PKG_VERSION").to_string() }
     pub fn version_full() -> String { format!("{}-linux", env!("CARGO_PKG_VERSION")) }
     pub fn state() -> State { State::NotInstalled }
-    pub fn set_update_channel(_channel: crate::settings::UpdateChannel) {}
-    pub fn is_beta(_version: &str) -> bool { false }
     pub fn is_important(_version: &str) -> bool { false }
     pub fn shown_version(version: &str) -> String { version.to_string() }
     pub fn ready_since() -> Option<std::time::Instant> { None }

@@ -57,9 +57,6 @@ pub const FOLDER_KEYS: &[&str] = &[
     "index_drives",
 ];
 
-/// Which releases the updater takes: a file from someone who follows the test builds must not move this PC to them without a word.
-const CHANNEL_KEY: &str = "beta_updates";
-
 /// What this PC keeps to itself: the history of searches and of the folders open, the sessions, the folders apps' dialogs start in,
 /// the weather city, and Ferry's name and inbox. Left out of an export (a private security report: an exported file shared with others
 /// carried them), and kept as they are at an import.
@@ -95,7 +92,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty), and those of
-/// [`FOLDER_KEYS`] that bring an address on another computer, and the update channel when the file's takes more test builds.
+/// [`FOLDER_KEYS`] that bring an address on another computer.
 pub fn changed_programs(imported: &toml::Table, current: &toml::Table) -> Vec<&'static str> {
     let programs = PROGRAM_KEYS.iter().copied().filter(|k| imported.get(*k).is_some_and(|v| Some(v) != current.get(*k)));
     let folders = FOLDER_KEYS.iter().copied().filter(|k| {
@@ -103,9 +100,7 @@ pub fn changed_programs(imported: &toml::Table, current: &toml::Table) -> Vec<&'
         let ours = of(current);
         of(imported).iter().any(|a| !ours.contains(a))
     });
-    let channel = |t: &toml::Table| crate::settings::Settings::update_choices(t).1;
-    let tests = (channel(imported) as u8 > channel(current) as u8).then_some(CHANNEL_KEY);
-    programs.chain(folders).chain(tests).collect()
+    programs.chain(folders).collect()
 }
 
 /// The texts in `v` that name a place on another computer (`\\server\share`, with either slash).
@@ -272,7 +267,6 @@ s.recent_hidden = old.recent_hidden.clone();
                     s.project_open = old.project_open.clone();
                     s.index_let_in = old.index_let_in.clone();
                     s.index_drives = old.index_drives.clone();
-                    s.beta_updates = old.beta_updates;
                 }
             });
             true
@@ -316,7 +310,7 @@ mod tests {
     #[test]
     fn every_program_setting_is_kept_from_this_pc_when_the_programs_are_not_taken() {
         let src = include_str!("settings_transfer.rs");
-        for k in PROGRAM_KEYS.iter().chain(FOLDER_KEYS).chain(&[CHANNEL_KEY, "project_open"]) {
+        for k in PROGRAM_KEYS.iter().chain(FOLDER_KEYS).chain(&["project_open"]) {
             let kept = [format!("s.{k} = old.{k}.clone();"), format!("s.{k} = old.{k};")];
             assert!(kept.iter().any(|l| src.contains(l.as_str())), "{k} is not kept from this PC when the programs are not taken");
         }
@@ -357,21 +351,6 @@ show_hidden = true",
         assert_eq!(asks("[[sidebar_groups]]\nname = 'g'\nfolders = ['\\\\elsewhere\\x']"), ["sidebar_groups"]);
         assert_eq!(asks("drive_places = ['//elsewhere/x']"), ["drive_places"]);
         assert!(asks("[[projects]]\nname = 'a'\npinned = ['D:\\Work']").is_empty());
-    }
-
-    #[test]
-    fn a_file_never_moves_this_pc_to_test_builds_without_asking() {
-        let t = |s: &str| toml::from_str::<toml::Table>(s).unwrap();
-        for (file, here, asks) in [
-            ("beta_updates = 'nightly'", "", true),
-            ("update_channel = 'nightly'", "beta_updates = true", true),
-            ("beta_updates = true", "beta_updates = false", true),
-            ("beta_updates = 'canary'", "beta_updates = true", false),
-            ("beta_updates = false", "beta_updates = 'nightly'", false),
-            ("theme = 'dark'", "beta_updates = true", false),
-        ] {
-            assert_eq!(changed_programs(&t(file), &t(here)) == [CHANNEL_KEY], asks, "{file} over {here:?}");
-        }
     }
 
     #[test]

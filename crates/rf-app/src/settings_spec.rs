@@ -817,7 +817,6 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("binary_prefixes", Some(Language), Top),
     // 1.11 Updates
     p("auto_update", Some(Updates), Top),
-    p("beta_updates", Some(Updates), Top),
     p("show_whats_new", Some(Updates), Top),
     p("dismissed_update", Some(Updates), Top),
     // 1.11 Performance

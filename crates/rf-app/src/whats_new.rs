@@ -302,7 +302,7 @@ fn action_place(name: &str) -> Option<Place> {
         "seasonal" => Sub::GeneralSeasonal,
         "dock" => Sub::DockGeneral,
         "desktop" => Sub::Desktop,
-        // (the update channels' card: System › Updates since M21)
+        // (the updates' cards: System › Updates since M21)
         "about" => Sub::Updates,
         "language" => Sub::GeneralLanguage,
         "shortcuts" => Sub::Shortcuts,

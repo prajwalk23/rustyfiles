@@ -32,6 +32,27 @@ pub const FIELD_GAP: f32 = 8.0;
 pub const SEARCH_TEXT_ROOM: f32 = SEARCH_W - 2.0 * FIELD_PAD_X - FIELD_ICON - FIELD_GAP;
 /// Where the search field's left edge is, from the island's left edge: the padding, the logo and the gap.
 pub const SEARCH_LEFT: f32 = SIDE_PAD + LOGO + LOGO_GAP;
+/// [`SEARCH_LEFT`] as the row is now: further on by the Task View button, when there is one.
+pub fn search_left() -> f32 {
+    SEARCH_LEFT + task_view_extra(task_view(), LOGO_GAP, LOGO)
+}
+
+/// The Task View button beside Start (`Settings::dock_task_view`), as the dock process runs it (set from the settings by the host,
+/// like the search's mode).
+static TASK_VIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_task_view(on: bool) {
+    TASK_VIEW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn task_view() -> bool {
+    TASK_VIEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the Task View button adds after the Start button: its gap and its square, or nothing.
+pub fn task_view_extra(on: bool, gap: f32, size: f32) -> f32 {
+    if on { gap + size } else { 0.0 }
+}
 /// Gap between the search field and the weather.
 pub const WEATHER_GAP: f32 = 12.0;
 /// The weather picture and the gap before the temperature.
@@ -89,7 +110,7 @@ pub fn left_width_with(search: Option<rf_win::dock::monitors::Search>, temp: Opt
         Some(Search::Button) => LOGO_GAP + SEARCH_BUTTON,
         None => 0.0,
     };
-    SIDE_PAD + LOGO + search_part + temp.map_or(0.0, |t| WEATHER_GAP + weather_width_lines(t, condition)) + SIDE_PAD
+    SIDE_PAD + LOGO + task_view_extra(task_view(), LOGO_GAP, LOGO) + search_part + temp.map_or(0.0, |t| WEATHER_GAP + weather_width_lines(t, condition)) + SIDE_PAD
 }
 
 /// The space at the far end of the leading controls. In a shared island the app row already has its own inset (issue 1939).
@@ -111,7 +132,7 @@ pub(super) fn left_length(home: bool, search: rf_win::dock::monitors::Search, ve
         let shown = shown_search(search);
         let show_logo = vertical || home || secondary_logo(shown);
         let button = vertical || shown == Some(rf_win::dock::monitors::Search::Button);
-        let logo_part = if show_logo { MERGED_ICON } else { 0.0 };
+        let logo_part = if show_logo { MERGED_ICON + task_view_extra(task_view(), merged_gap(), MERGED_ICON) } else { 0.0 };
         let search_part = match shown {
             Some(_) if button => (if show_logo { merged_gap() } else { 0.0 }) + MERGED_ICON,
             Some(_) => (if show_logo { merged_gap() } else { 0.0 }) + SEARCH_W,
@@ -127,7 +148,7 @@ pub(super) fn left_length(home: bool, search: rf_win::dock::monitors::Search, ve
         return MERGED_PAD + logo_part + search_part + weather_part;
     }
     let full = if vertical {
-        2.0 * SIDE_PAD + LOGO
+        2.0 * SIDE_PAD + LOGO + task_view_extra(task_view(), LOGO_GAP, LOGO)
             + if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 }
             + if temp.is_some() { WEATHER_GAP + 36.0 } else { 0.0 }
     } else if home {
@@ -460,7 +481,7 @@ pub fn secondary_lengths(vertical: bool, search: rf_win::dock::monitors::Search,
         return (left_width_secondary(search), right_width_secondary(clock_width, bell));
     }
     let button = if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 };
-    (2.0 * SIDE_PAD + LOGO + button, right_width_secondary(CLOCK_H, bell))
+    (2.0 * SIDE_PAD + LOGO + task_view_extra(task_view(), LOGO_GAP, LOGO) + button, right_width_secondary(CLOCK_H, bell))
 }
 
 // ---- the middle island
@@ -1399,6 +1420,9 @@ mod search_setting_tests {
     /// The search setting only ever makes the search smaller than the monitor allows, and the island is as wide as what it shows.
     #[test]
     fn the_search_setting_shrinks_the_left_island() {
+        // (the Task View button adds its gap and its square, and nothing when off)
+        assert_eq!(task_view_extra(true, LOGO_GAP, LOGO), LOGO_GAP + LOGO);
+        assert_eq!(task_view_extra(false, LOGO_GAP, LOGO), 0.0);
         assert_eq!(search_for(DockSearch::Field, Search::Field), Some(Search::Field));
         assert_eq!(search_for(DockSearch::Field, Search::Button), Some(Search::Button), "a narrow monitor keeps its button");
         assert_eq!(search_for(DockSearch::Icon, Search::Field), Some(Search::Button));

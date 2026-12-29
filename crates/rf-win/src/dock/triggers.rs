@@ -17,6 +17,7 @@ pub struct KeyStep {
 pub const VK_LWIN: u16 = 0x5B;
 pub const VK_A: u16 = 0x41;
 pub const VK_N: u16 = 0x4E;
+pub const VK_TAB: u16 = 0x09;
 
 /// The steps of "hold the Windows key, tap `key`, release the Windows key" (no `key`: the Windows key alone).
 pub fn win_chord(key: Option<u16>) -> Vec<KeyStep> {
@@ -98,6 +99,11 @@ pub fn send(steps: &[KeyStep]) -> bool {
 /// The user clicked the Windows logo: open the Start menu.
 pub fn start_menu() -> bool {
     send(&start_menu_steps())
+}
+
+/// The user clicked the Task View button: Win+Tab.
+pub fn task_view() -> bool {
+    send(&win_chord(Some(VK_TAB)))
 }
 
 /// Windows' own menu of system tools (what a right click on its Start button gives): Win+X.

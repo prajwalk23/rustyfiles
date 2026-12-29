@@ -2430,6 +2430,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Pil azaldı", "Low battery"),
     ("Pilde", "On battery"),
     ("Daha yuvarlak Başlat logosu", "Rounder Start logo"),
+    ("Görev görünümü düğmesi", "Task View button"),
+    ("Başlat düğmesinin yanında, açık pencereleri gösteren bir düğme durur (Win+Tab gibi).", "A button beside Start shows the open windows (as Win+Tab does)."),
     ("Başlat düğmesindeki logonun dış köşeleri belirgin biçimde yuvarlatılır.", "The outer corners of the Start button's logo are clearly rounded."),
     ("Prize takılı", "Plugged in"),
     ("Ağ hızını göster", "Show the network speed"),

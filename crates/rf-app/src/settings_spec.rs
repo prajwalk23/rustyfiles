@@ -393,6 +393,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_animation_speed", Some(DockLook), Top),
     p("dock_start_logo_round", Some(DockStart), Top),
     p("dock_task_view", Some(DockStart), Top),
+    p("dock_own_task_view", Some(DockStart), Child),
     p("dock_leave_digits", Some(DockStart), Top),
     p("dock_start_main_only", Some(Dock), Child),
     p("dock_autohide", Some(Dock), Top),
@@ -898,6 +899,8 @@ pub(crate) enum Needs {
     /// The dock runs with our Start menu: the Windows key opens our Start only then (`keylayer::wanted`: `runs(WinKey) &&
     /// dock_own_start`, issue 155), so its switch does nothing with Windows' Start chosen (design F8).
     OwnStart,
+    /// The dock runs with the Task View button beside Start: which task view it opens is a setting only then.
+    TaskViewButton,
     /// The Windows key opens our Start (`keylayer::wanted`'s first: the Windows key's part on and our Start chosen): the Dock takes
     /// Win+S and Win+Q only then (`keylayer::apply`, `dock_keys`), so Win+S's switch does nothing while the key is Windows' own
     /// (review of M28).
@@ -941,6 +944,7 @@ impl Needs {
             Needs::Glass => s.dock_enabled && !s.dock_opaque && !s.dock_performance,
             Needs::Taskbar => s.dock_enabled && s.shell_hide_taskbar,
             Needs::OwnStart => s.dock_enabled && s.dock_own_start,
+            Needs::TaskViewButton => s.dock_enabled && s.dock_task_view,
             Needs::WinKey => s.dock_enabled && s.dock_own_start && s.shell_win_key,
             Needs::Switcher => s.dock_enabled && s.shell_own_switcher,
             Needs::TrayHost => s.dock_enabled && s.shell_tray_host,
@@ -958,6 +962,7 @@ impl Needs {
         match self {
             Needs::Taskbar => Some(|s| s.shell_hide_taskbar = true),
             Needs::OwnStart => Some(|s| s.dock_own_start = true),
+            Needs::TaskViewButton => Some(|s| s.dock_task_view = true),
             Needs::WinKey => Some(|s| {
                 s.dock_own_start = true;
                 s.shell_win_key = true;
@@ -982,6 +987,7 @@ impl Needs {
             Needs::AsShellNoHistory => t!("rustyfiles pano geçmişi açıkken Win+V onundur."),
             Needs::OwnStart => t!("Windows'un Başlat menüsü seçili: bu ayar yalnızca “rustyfiles Başlat menüsünü kullan” açıkken işe yarar."),
             Needs::WinKey => t!("Windows tuşu rustyfiles Başlat'ını açmıyor: bu ayar yalnızca “rustyfiles Başlat menüsünü kullan” ve “Windows tuşu rustyfiles Başlat'ını açsın” açıkken işe yarar."),
+            Needs::TaskViewButton => t!("Görev görünümü düğmesi kapalı: bu ayar yalnızca “Görev görünümü düğmesi” açıkken işe yarar."),
             Needs::Switcher => t!("Alt+Tab Windows'unkini açıyor: bu ayar yalnızca “Alt+Tab rustyfiles'ın pencere değiştiricisini açsın” açıkken işe yarar."),
             Needs::TrayHost => t!("Programların tepsi simgeleri Dock'ta değil: bu ayar yalnızca “Programların tepsi simgeleri Dock'ta” açıkken işe yarar."),
             Needs::SeparateIslands => t!("Bu ayar yalnızca ayrı adalar düzeninde geçerlidir; Tek ada veya Her zaman tek çubuk seçiliyken kullanılamaz."),

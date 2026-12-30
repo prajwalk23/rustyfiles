@@ -493,6 +493,7 @@ impl Actions for GpuiActions<'_> {
             // (however the switcher closes, the chord of this opening is over: without this it would go on swallowing Tab, the arrows,
             // Enter and Escape for a switcher that is gone)
             on_closed: Some(Rc::new(move |_how: Closing, _cx: &mut App| shared.chord_closed(seq))),
+            keep: Default::default(),
         };
         switcher::open(req, self.cx)
     }

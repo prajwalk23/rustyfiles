@@ -2370,6 +2370,9 @@ pub struct Settings {
     pub dock_start_logo_round: bool,
     /// A Task View button beside the Dock's Start button, as Windows' taskbar has one (off).
     pub dock_task_view: bool,
+    /// The Task View button opens rustyfiles' own panel of open windows instead of Windows' Task View (off). With rustyfiles as the
+    /// shell it always does: Windows' is not there (issue 4366).
+    pub dock_own_task_view: bool,
     /// Published calendar addresses (iCal: Google Calendar's "secret address in iCal format", Outlook's or Apple's published link),
     /// one per line, each with the calendar's colour after it if the user wants (`https://… #30D158`): their events are shown together
     /// in the Dock's calendar, read-only (empty: none, and nothing is fetched). Secrets: never logged.
@@ -3346,6 +3349,7 @@ impl Default for Settings {
             dock_start_main_only: false,
             dock_start_logo_round: false,
             dock_task_view: false,
+            dock_own_task_view: false,
             dock_calendar_url: String::new(),
             dock_reveal_delay: 0,
             dock_opaque: false,

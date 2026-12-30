@@ -880,14 +880,17 @@ pub(super) fn press_start(mon: MonId, cx: &mut App) {
     }
 }
 
-/// What a click on the Task View button does: Windows' Task View (Win+Tab) beside Explorer; with rustyfiles as the shell
-/// Explorer's is not there (issue 4366), so our own window switcher opens.
-fn press_task_view(cx: &mut App) {
+/// What a click on the Task View button does: Windows' Task View (Win+Tab), or our own (the window switcher, which a second click
+/// closes) when the setting asks for it or Windows' is not there (rustyfiles as the shell, issue 4366). `keep`: the button, screen
+/// px.
+fn press_task_view(keep: rf_win::dock::Rect, cx: &mut App) {
     super::panel::close(rf_win::dock::panel::CloseCause::ClickOutside, cx);
-    if rf_win::desktop::showdesktop::explorer_running() {
-        rf_win::dock::triggers::task_view();
+    let own = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_own_task_view);
+    if own || !rf_win::desktop::showdesktop::explorer_running() {
+        // (after this click is done with: making a window sends it messages, and the dock's window is still busy with the click)
+        cx.defer(move |cx| crate::shell::switcher::toggle_task_view(keep, cx));
     } else {
-        crate::shell::switcher::open_task_view(cx);
+        rf_win::dock::triggers::task_view();
     }
 }
 
@@ -1118,9 +1121,12 @@ impl Render for LeftIsland {
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(plate))
                 .child(task_view_glyph(tk, pal.text().hsla(), secondary))
-                .on_click(move |ev, _, cx| {
+                .on_click(move |ev, window, cx| {
                     if is_left_click(ev) {
-                        press_task_view(cx);
+                        // (one button's width each way of the pointer, which is on the button: a second click anywhere on it is inside)
+                        let reach = (size * k * window.scale_factor()).round() as i32;
+                        let keep = rf_win::dock::panel::cursor().map(|(x, y)| rf_win::dock::Rect::new(x - reach, y - reach, x + reach, y + reach));
+                        press_task_view(keep.unwrap_or_default(), cx);
                     }
                 })
                 .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| {

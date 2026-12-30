@@ -26,6 +26,9 @@ pub struct Look {
     pub cursor: Option<(i32, i32)>,
     /// The switcher's window, device px.
     pub rect: Rect,
+    /// The button that opened it, device px (empty: none): a click there is the button's to answer, closing here as well would
+    /// open the switcher again at once.
+    pub keep: Rect,
 }
 
 /// Whether to close. `hooked`: the keys come from the host's keyboard hook, so the switcher's window is not expected to be in front
@@ -40,7 +43,7 @@ pub fn should_dismiss_for(look: &Look, hooked: bool, held_by_menu: bool) -> bool
     if held_by_menu {
         return false;
     }
-    let outside = look.cursor.is_some_and(|c| panel::outside_click(look.was_down, look.down, c, look.rect, Rect::default()));
+    let outside = look.cursor.is_some_and(|c| panel::outside_click(look.was_down, look.down, c, look.rect, look.keep));
     outside || (!hooked && panel::lost_foreground(look.hwnd, look.foreground, look.been_front, look.since_open_ms))
 }
 
@@ -61,6 +64,7 @@ mod tests {
             down: false,
             cursor: Some((500, 500)),
             rect: Rect::new(100, 100, 900, 700),
+            keep: Rect::default(),
         }
     }
 
@@ -104,6 +108,14 @@ mod tests {
         assert!(!should_dismiss(&held, false));
         // and no pointer is no click
         assert!(!should_dismiss(&Look { cursor: None, down: true, ..look() }, false));
+    }
+
+    #[test]
+    fn a_click_on_the_button_that_opened_it_is_left_to_the_button() {
+        let button = Rect::new(0, 0, 80, 80);
+        let on_it = Look { down: true, cursor: Some((50, 50)), keep: button, ..look() };
+        assert!(!should_dismiss(&on_it, false));
+        assert!(should_dismiss(&Look { cursor: Some((90, 50)), ..on_it }, false), "beside the button is outside as before");
     }
 
     #[test]

@@ -53,11 +53,14 @@ pub struct OpenRequest {
     /// host can tell its chord (`Chord::closed_elsewhere`): otherwise its chord would stay open and go on swallowing Tab, the
     /// arrows, Enter and Escape for a switcher that is gone.
     pub on_closed: Option<Rc<dyn Fn(Closing, &mut App)>>,
+    /// Where the button that opens it is, screen px (empty: no button): the watch for clicks outside leaves a click there to the
+    /// button, which closes the switcher itself.
+    pub keep: rf_win::dock::Rect,
 }
 
 impl Default for OpenRequest {
     fn default() -> Self {
-        OpenRequest { scope: Scope::AllWindows, backwards: false, hooked: false, on_closed: None }
+        OpenRequest { scope: Scope::AllWindows, backwards: false, hooked: false, on_closed: None, keep: Default::default() }
     }
 }
 
@@ -100,6 +103,16 @@ pub fn open_task_view(cx: &mut App) -> bool {
     open(OpenRequest::default(), cx)
 }
 
+/// The Dock's Task View button, at `keep` (screen px): the first click opens the switcher to stay, a click while it is open puts it
+/// away, as Windows' own button does.
+pub fn toggle_task_view(keep: rf_win::dock::Rect, cx: &mut App) {
+    if is_open(cx) {
+        close(Closing::Cancelled, cx);
+    } else {
+        open(OpenRequest { keep, ..Default::default() }, cx);
+    }
+}
+
 /// Opens the switcher (does nothing when it is open). The windows are listed now, the panel is made on the monitor under the
 /// pointer and shown, and the pictures are registered once it is on the screen. False when it could not be opened (no monitor
 /// under the pointer, the window could not be made); true when it is open, already or now.
@@ -139,9 +152,10 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         ..Default::default()
     };
     let hooked = req.hooked;
+    let keep = req.keep;
     // (read before the switcher's own window is there)
     let take_front = !hooked || rf_win::switcher::pointer_is_held();
-    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx)));
+    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, keep, window, cx)));
     let handle = match opened {
         Ok(h) => h,
         Err(e) => {

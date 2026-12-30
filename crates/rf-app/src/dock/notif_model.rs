@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use rf_win::toasts::picture::Picture;
-use rf_win::toasts::{Access, Ago, Group, Toast, group_key};
+use rf_win::toasts::{Access, Ago, Group, Toast};
 
 use super::cc_model::Words;
 
@@ -37,6 +37,21 @@ pub const GAP: f32 = 4.0;
 const MIN_H: f32 = 190.0;
 const MAX_H: f32 = 600.0;
 
+// ------------------------------------------------------------------ a card dragged away
+
+/// How far right a card is dragged, and let go, to clear its notification (logical px).
+pub const SWIPE_CLEAR: f32 = 96.0;
+/// A press that moved no further than this is still a click.
+pub const SWIPE_SLOP: f32 = 4.0;
+
+/// A card dragged `dx` right of where it was taken: how opaque it is and how far it has moved (logical px). It does not go left,
+/// and it fades at once past the point where letting go clears it, so that point can be seen.
+pub fn swipe_frame(dx: f32) -> (f32, f32) {
+    let slide = dx.max(0.0);
+    let alpha = if slide >= SWIPE_CLEAR { 0.4 } else { 1.0 - 0.25 * slide / SWIPE_CLEAR };
+    (alpha, slide)
+}
+
 // ------------------------------------------------------------------ a notification leaving
 
 /// How long one notification takes to leave (it slides to the side and fades), ms.
@@ -55,29 +70,6 @@ pub const LEAVE_HOLD_MS: u32 = 4000;
 /// instead of occupying an empty invisible row while waiting for Windows to confirm removal (issue 5158).
 pub fn is_hidden_leaving(since_ms: i64) -> bool {
     since_ms >= i64::from(LEAVE_MS)
-}
-
-/// Keeps existing app group order steady across removals (issue 5158): groups with newly arrived notifications
-/// move to the top in `new_groups` (newest-first) order, while groups that only kept or lost items preserve their
-/// previous relative order from `prev_keys`.
-pub fn keep_group_order(prev_keys: &[String], prev_ids: &HashSet<u32>, toasts: &[Toast], new_groups: Vec<Group>) -> Vec<Group> {
-    if prev_keys.is_empty() {
-        return new_groups;
-    }
-    let key_of = |g: &Group| g.items.first().map(|&i| rf_win::toasts::group_key(&toasts[i])).unwrap_or_default();
-    let mut arrived = Vec::new();
-    let mut stayed = Vec::new();
-    for g in new_groups {
-        let has_new = g.items.iter().any(|&i| !prev_ids.contains(&toasts[i].id));
-        if has_new {
-            arrived.push(g);
-        } else {
-            stayed.push((key_of(&g), g));
-        }
-    }
-    stayed.sort_by_key(|(k, _)| prev_keys.iter().position(|p| p == k).unwrap_or(usize::MAX));
-    arrived.extend(stayed.into_iter().map(|(_, g)| g));
-    arrived
 }
 
 /// When notification `i` of `n` that leave together starts to go, ms after the first.
@@ -150,12 +142,13 @@ pub fn cards(g: &Group, toasts: &[Toast]) -> Vec<Card> {
     g.items.iter().flat_map(|&i| (0..toasts[i].pictures.len().max(1)).map(move |shot| Card { toast: i, shot })).collect()
 }
 
-/// Whether the user has opened this program's stack.
-pub fn is_open(g: &Group, toasts: &[Toast], open: &HashSet<String>) -> bool {
-    g.items.first().is_some_and(|&i| open.contains(&group_key(&toasts[i])))
+/// Whether the user has opened this stack. `open` holds the ids of opened notifications, so a stack stays open when another
+/// joins it or the one on top goes.
+pub fn is_open(g: &Group, toasts: &[Toast], open: &HashSet<u32>) -> bool {
+    g.items.iter().any(|&i| open.contains(&toasts[i].id))
 }
 
-/// The cards of a program that are drawn, and how many lie under the top one. A program with several is a stack until the user
+/// The cards of a group that are drawn, and how many lie under the top one. A group with several is a stack until the user
 /// opens it: only its newest shows. `going`: a notification is on its way out; `gone`: it has finished leaving.
 pub fn shown(g: &Group, toasts: &[Toast], open: bool, going: impl Fn(u32) -> bool, gone: impl Fn(u32) -> bool) -> (Vec<Card>, usize) {
     let mut all = cards(g, toasts);
@@ -174,7 +167,7 @@ pub fn shown(g: &Group, toasts: &[Toast], open: bool, going: impl Fn(u32) -> boo
 }
 
 /// The notifications the keyboard walks, in the order they are drawn (not those under a closed stack).
-pub fn order(groups: &[Group], toasts: &[Toast], open: &HashSet<String>) -> Vec<u32> {
+pub fn order(groups: &[Group], toasts: &[Toast], open: &HashSet<u32>) -> Vec<u32> {
     groups.iter().flat_map(|g| shown(g, toasts, is_open(g, toasts, open), |_| false, |_| false).0).filter(|c| c.shot == 0).map(|c| toasts[c.toast].id).collect()
 }
 
@@ -189,7 +182,7 @@ pub fn cursor_on_top(groups: &[Group], toasts: &[Toast], order: &[u32], cursor: 
 }
 
 /// What the list shows, counted. `has_picture`: whether a picture gets its place on the card (one that could not be read does not).
-pub fn content(groups: &[Group], toasts: &[Toast], open: &HashSet<String>, has_picture: impl Fn(&Picture) -> bool) -> Content {
+pub fn content(groups: &[Group], toasts: &[Toast], open: &HashSet<u32>, has_picture: impl Fn(&Picture) -> bool) -> Content {
     let (mut items, mut shots, mut previews, mut edges) = (0, 0, 0, 0);
     for g in groups {
         let (cards, under) = shown(g, toasts, is_open(g, toasts, open), |_| false, |_| false);
@@ -253,9 +246,9 @@ pub fn step_cursor(order: &[u32], cursor: Option<u32>, down: bool) -> Option<u32
     Some(order[next])
 }
 
-/// The position of the notification `id` among the children of the list's column (each program's heading is a child, then its
+/// The position of the notification `id` among the children of the list's column (each group's heading is a child, then its
 /// cards; a closed stack is one child), for scrolling the cursor into view.
-pub fn child_index(groups: &[Group], toasts: &[Toast], open: &HashSet<String>, id: u32) -> Option<usize> {
+pub fn child_index(groups: &[Group], toasts: &[Toast], open: &HashSet<u32>, id: u32) -> Option<usize> {
     let mut at = 0;
     for g in groups {
         at += 1;
@@ -384,7 +377,7 @@ mod tests {
         let list = vec![toast(1, "a", 100), toast(2, "b", 300), toast(3, "a", 200)];
         let g = group(&list);
         // b (300): heading, id 2. a: heading, id 3 (200), id 1 (100)
-        let open: HashSet<String> = ["a".to_string()].into();
+        let open: HashSet<u32> = [3].into();
         assert_eq!(child_index(&g, &list, &open, 2), Some(1));
         assert_eq!(child_index(&g, &list, &open, 3), Some(3));
         assert_eq!(child_index(&g, &list, &open, 1), Some(4));
@@ -397,7 +390,7 @@ mod tests {
         let list = vec![toast(1, "a", 100), toast(2, "a", 300), toast(3, "a", 200), toast(4, "b", 50)];
         let g = group(&list);
         let none = HashSet::new();
-        let open: HashSet<String> = ["a".to_string()].into();
+        let open: HashSet<u32> = [1].into();
         let no = |_| false;
         assert_eq!(shown(&g[0], &list, false, no, no), (vec![Card { toast: 1, shot: 0 }], 2));
         assert_eq!(shown(&g[0], &list, true, no, no).0.len(), 3);
@@ -422,30 +415,37 @@ mod tests {
         let list = vec![t];
         let g = group(&list);
         assert_eq!(content(&g, &list, &HashSet::new(), |_| true), Content::List { groups: 1, items: 1, shots: 0, previews: 1, edges: 2 });
-        let open: HashSet<String> = ["snip".to_string()].into();
+        let open: HashSet<u32> = [7].into();
         assert_eq!(content(&g, &list, &open, |_| true), Content::List { groups: 1, items: 1, shots: 3, previews: 4, edges: 0 });
         assert_eq!(content(&g, &list, &open, |p| p.created == 0), Content::List { groups: 1, items: 1, shots: 3, previews: 1, edges: 0 });
         assert_eq!(order(&g, &list, &open), [7], "the keyboard walks notifications, not their earlier screenshots");
     }
 
     #[test]
-    fn groups_keep_order_on_removal_and_move_to_top_on_arrival() {
-        let prev = vec![toast(1, "discord", 300), toast(2, "grok", 250), toast(3, "grok", 100), toast(4, "outlook", 200)];
-        let prev_groups = group(&prev);
-        let prev_keys: Vec<String> = prev_groups.iter().map(|g| rf_win::toasts::group_key(&prev[g.items[0]])).collect();
-        let prev_ids: HashSet<u32> = prev.iter().map(|t| t.id).collect();
-        assert_eq!(prev_keys, ["discord", "grok", "outlook"]);
+    fn a_stack_is_of_neighbours_in_time_and_stays_open_when_two_become_one() {
+        let list = vec![toast(1, "a", 400), toast(2, "b", 300), toast(3, "a", 200), toast(4, "a", 100)];
+        let g = group(&list);
+        assert_eq!(g.iter().map(|g| g.items.len()).collect::<Vec<_>>(), [1, 1, 2], "b lies between a's");
+        // the lower stack is open; b goes, and a's become one, open as well
+        let open: HashSet<u32> = [3].into();
+        let left: Vec<Toast> = list.iter().filter(|t| t.id != 2).cloned().collect();
+        let g = group(&left);
+        assert_eq!(g.len(), 1);
+        assert!(is_open(&g[0], &left, &open));
+        assert_eq!(order(&g, &left, &open), [1, 3, 4]);
+    }
 
-        // Removing the newest Grok toast drops its timestamp below Outlook, yet Grok keeps its position.
-        let after_remove = vec![toast(1, "discord", 300), toast(3, "grok", 100), toast(4, "outlook", 200)];
-        let kept = keep_group_order(&prev_keys, &prev_ids, &after_remove, group(&after_remove));
-        assert_eq!(kept.iter().map(|g| g.app_id.as_str()).collect::<Vec<_>>(), ["discord", "grok", "outlook"]);
+    #[test]
+    fn a_card_is_dragged_only_to_the_right_and_shows_when_letting_go_clears_it() {
+        assert_eq!(swipe_frame(-40.0), (1.0, 0.0), "not to the left");
+        assert_eq!(swipe_frame(0.0), (1.0, 0.0));
+        let (near, far) = (swipe_frame(SWIPE_CLEAR - 1.0), swipe_frame(SWIPE_CLEAR));
+        assert!(near.0 > far.0 + 0.2, "{near:?} {far:?}");
+        assert_eq!(far.1, SWIPE_CLEAR);
+    }
 
-        // A newly arrived Outlook toast moves Outlook to the top while Discord and Grok keep their relative order.
-        let after_arrive = vec![toast(1, "discord", 300), toast(3, "grok", 100), toast(4, "outlook", 200), toast(5, "outlook", 400)];
-        let moved = keep_group_order(&prev_keys, &prev_ids, &after_arrive, group(&after_arrive));
-        assert_eq!(moved.iter().map(|g| g.app_id.as_str()).collect::<Vec<_>>(), ["outlook", "discord", "grok"]);
-
+    #[test]
+    fn a_notification_that_has_slid_out_leaves_the_layout() {
         // Slide-out completion hides the row from layout.
         assert!(!is_hidden_leaving(0));
         assert!(!is_hidden_leaving(i64::from(LEAVE_MS) - 1));

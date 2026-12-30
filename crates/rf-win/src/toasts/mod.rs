@@ -243,7 +243,7 @@ impl Snapshot {
 
 // ------------------------------------------------------------------ grouping and order
 
-/// The notifications of one program, newest first.
+/// Notifications of one program with no other program's between them in time, newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub app_id: String,
@@ -260,20 +260,20 @@ fn newest_first(a: &Toast, b: &Toast) -> std::cmp::Ordering {
     b.created.cmp(&a.created).then(b.id.cmp(&a.id))
 }
 
-/// Groups by program: inside a group the newest first, and the group of the newest notification first. Equal times are told apart by
-/// the id (the later one is newer), so the order never depends on the order Windows listed them in.
+/// Newest first, and one program's notifications that follow each other there are one group: another program's arriving between
+/// them starts a new one, however much or little time lies between. Equal times are told apart by the id (the later one is newer), so
+/// the order never depends on the order Windows listed them in.
 pub fn group(toasts: &[Toast]) -> Vec<Group> {
     let mut order: Vec<usize> = (0..toasts.len()).collect();
     order.sort_by(|&a, &b| newest_first(&toasts[a], &toasts[b]));
     let mut groups: Vec<(String, Group)> = Vec::new();
     for i in order {
         let key = group_key(&toasts[i]);
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, g)) => g.items.push(i),
-            None => groups.push((key, Group { app_id: toasts[i].app_id.clone(), app: toasts[i].app.clone(), items: vec![i] })),
+        match groups.last_mut() {
+            Some((k, g)) if *k == key => g.items.push(i),
+            _ => groups.push((key, Group { app_id: toasts[i].app_id.clone(), app: toasts[i].app.clone(), items: vec![i] })),
         }
     }
-    // (the groups were opened in the order of their newest item, which is the order of `order`)
     groups.into_iter().map(|(_, g)| g).collect()
 }
 
@@ -833,11 +833,10 @@ mod tests {
             toast(5, "mail", "Mail", 50),
         ];
         let g = group(&list);
-        // mail has the newest (300), news next (250), chat last (200)
-        assert_eq!(g.iter().map(|g| g.app.as_str()).collect::<Vec<_>>(), ["Mail", "News", "Chat"]);
-        assert_eq!(g[0].items, vec![1, 4], "mail: id 2 (300) then id 5 (50)");
+        // by time: mail (300), news (250), chat (200), chat (100), mail (50): only the two of chat are neighbours
+        assert_eq!(g.iter().map(|g| g.app.as_str()).collect::<Vec<_>>(), ["Mail", "News", "Chat", "Mail"]);
         assert_eq!(g[2].items, vec![2, 0], "chat: id 3 (200) then id 1 (100)");
-        assert_eq!(draw_order(&list, &g), vec![2, 5, 4, 3, 1]);
+        assert_eq!(draw_order(&list, &g), vec![2, 4, 3, 1, 5], "the latest first, whatever its program");
         // every item exactly once
         let mut all: Vec<usize> = g.iter().flat_map(|g| g.items.clone()).collect();
         all.sort_unstable();

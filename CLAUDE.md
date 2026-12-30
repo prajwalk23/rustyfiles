@@ -5,6 +5,10 @@
 This file adds to AGENTS.md (imported above), which holds the rules. Keep changes to this file out of pull requests to
 `gelenmedya/rustyfiles` unless the pull request is about it.
 
+## Worktrees
+
+Never create a git worktree unless the user asks for one. Work in the current checkout, subagents included.
+
 ## Toolchain and commands
 
 Rust **1.100 or newer** is required (`rust-version` in the root `Cargo.toml`); run `rustup update stable` if cargo refuses
@@ -23,9 +27,9 @@ python scripts/i18n_check.py                            # locale files against _
 In a fork with an `upstream` remote for `gelenmedya/rustyfiles`, `git fetch upstream main` does the fetch that AGENTS.md
 asks for.
 
-CI (on pull requests and by hand, not on pushes to `main`) runs more than AGENTS.md lists: `cargo check` and `cargo test`
-of `rf-linux` on Linux, `cargo-deny`, an ARM64 release build that includes `rf-shellguard`, `rf-elevate` and
-`rf-launcher`, and a Linux `cargo check -p rf-app` that does not fail the run.
+CI (on pull requests and by hand, not on pushes to `main`) runs two jobs in this fork, both on Windows x64:
+`cargo test --workspace` and a release build of `rf-app` and `rf-dialog`. There is no ARM64 build (which AGENTS.md still
+lists), no Linux check and no `cargo-deny` run.
 
 ## Releases (this fork)
 

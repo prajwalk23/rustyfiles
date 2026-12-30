@@ -2,14 +2,18 @@
 //! panel's rectangle and every card's rectangles out. The view draws at these positions and DWM draws the live pictures at the same
 //! ones, so there is one source for both.
 //!
-//! THE DESIGN (logical px at full size): a card is 224 x 176: 10 px inside the card a 24 px row with the app's small icon, the title
-//! and, on the selected card, a close button at its right end; under it a 204 x 124 box for the picture. The row is ON TOP since
-//! 0.8.3: a button in the card's upper right corner cannot stand over the
+//! THE DESIGN (logical px at the design's size, `factor` 1): a card is 224 x 176: 10 px inside the card a 24 px row with the app's
+//! small icon, the title and, on the selected card, a close button at its right end; under it a 204 x 124 box for the picture. The row
+//! is ON TOP since 0.8.3: a button in the card's upper right corner cannot stand over the
 //! picture, which DWM draws over everything of ours, so the corner has to be the row's, as in Windows' own switcher. Cards are 12 px apart and the panel keeps 24 px around them. Cards wrap into
-//! rows, the number of columns is the widest that fits and then evened out (12 windows are 2 rows of 6, not 10 and 2). The panel
-//! takes at most 92 % of the work area's width and 80 % of its height. Up to about 12 windows fit at full size on an ordinary
-//! monitor; more scale the CARDS down (not the gaps), in steps of 5 %, to half the full size at the least. Beyond what fits at half
-//! size the oldest windows are not shown ([`Layout::visible`]).
+//! rows, the number of columns is the widest that fits and then evened out (6 windows are 2 rows of 3, not 4 and 2). The panel
+//! takes at most 92 % of the work area's width and 80 % of its height.
+//!
+//! THE PICTURES ARE LARGER THAN THAT while there is room: up to [`MAX_FACTOR`] times the design's, about the size of Windows' own
+//! Alt+Tab (the user compared the two: Windows' cards were about 450 px wide on a 1080p screen, ours 224). Only the picture grows; the
+//! row, its icon and its text keep the design's size. Up to 8 windows get the largest pictures on a 1080p screen; more make the
+//! pictures smaller in steps of 5 %, and below the design's size the whole card, gaps excepted, to half the design's size at the least.
+//! Beyond what fits at half size the oldest windows are not shown ([`Layout::visible`]).
 //!
 //! The last row is centred when it is not full.
 
@@ -28,7 +32,15 @@ pub const PAD: f32 = 24.0;
 pub const MAX_WIDTH_SHARE: f32 = 0.92;
 pub const MAX_HEIGHT_SHARE: f32 = 0.80;
 pub const MIN_FACTOR: f32 = 0.5;
+/// How much larger than the design's the picture is at the most (see the module's notes).
+pub const MAX_FACTOR: f32 = 1.9;
 const FACTOR_STEP: f32 = 0.05;
+
+/// A card's size at `factor`, logical px: up to 1 the whole card scales; above, only its picture grows.
+fn card_size(factor: f32) -> (f32, f32) {
+    let chrome = factor.min(1.0);
+    (CARD_W * chrome + (CARD_W - 2.0 * INSET) * (factor - chrome), CARD_H * chrome + THUMB_H * (factor - chrome))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
@@ -38,7 +50,7 @@ pub struct Layout {
     pub rows: usize,
     /// The cards shown (all of them unless even half size does not fit).
     pub visible: usize,
-    /// Card size relative to full size.
+    /// The picture's size relative to the design's (above 1 only the picture is larger: [`Layout::chrome`] is the rest's).
     pub factor: f32,
     /// Device px per logical px.
     pub scale: f32,
@@ -67,25 +79,28 @@ pub fn plan(n: usize, work: Rect, scale: f32) -> Layout {
     let (work_w, work_h) = (work.width() as f32 / scale, work.height() as f32 / scale);
     let (max_w, max_h) = (work_w * MAX_WIDTH_SHARE, work_h * MAX_HEIGHT_SHARE);
     let avail_w = max_w - 2.0 * PAD;
-    let mut factor = 1.0f32;
+    let mut factor = MAX_FACTOR;
     let (mut cols, mut rows);
     loop {
-        let cw = CARD_W * factor;
+        let (cw, ch) = card_size(factor);
         cols = columns_for(n, avail_w, cw);
         rows = n.div_ceil(cols);
-        let height = rows as f32 * CARD_H * factor + (rows - 1) as f32 * GAP + 2.0 * PAD;
+        let height = rows as f32 * ch + (rows - 1) as f32 * GAP + 2.0 * PAD;
         let width = cols as f32 * cw + (cols - 1) as f32 * GAP + 2.0 * PAD;
         if (height <= max_h && width <= max_w) || factor <= MIN_FACTOR + 1e-4 {
             break;
         }
-        factor = (factor - FACTOR_STEP).max(MIN_FACTOR);
+        // (to the hundredth: steps of 0.05 from 1.9 would end a hair above the floor, not on it)
+        factor = (((factor - FACTOR_STEP) * 100.0).round() / 100.0).max(MIN_FACTOR);
     }
-    let card_w = px(CARD_W * factor, scale);
-    let card_h = px(CARD_H * factor, scale);
+    let (cw, ch) = card_size(factor);
+    let chrome = factor.min(1.0);
+    let card_w = px(cw, scale);
+    let card_h = px(ch, scale);
     let (gap, pad) = (px(GAP, scale), px(PAD, scale));
     // what fits at this size, when even half size is not enough
     let mut visible = n;
-    let height_of = |r: usize| r as f32 * CARD_H * factor + (r.saturating_sub(1)) as f32 * GAP + 2.0 * PAD;
+    let height_of = |r: usize| r as f32 * ch + (r.saturating_sub(1)) as f32 * GAP + 2.0 * PAD;
     if height_of(rows) > max_h {
         let mut r = rows;
         while r > 1 && height_of(r) > max_h {
@@ -110,9 +125,9 @@ pub fn plan(n: usize, work: Rect, scale: f32) -> Layout {
         card_h,
         gap,
         pad,
-        inset: px(INSET * factor, scale),
+        inset: px(INSET * chrome, scale),
         thumb_h: px(THUMB_H * factor, scale),
-        row_h: px(ROW_H * factor, scale),
+        row_h: px(ROW_H * chrome, scale),
         last_row,
     }
 }
@@ -132,7 +147,7 @@ impl Layout {
     /// The box the live picture (or the large icon) goes in, panel client coordinates: under the row.
     pub fn picture(&self, i: usize) -> Rect {
         let c = self.card(i);
-        let top = c.top + self.inset + self.row_h + px(6.0 * self.factor, self.scale);
+        let top = c.top + self.inset + self.row_h + px(6.0 * self.chrome(), self.scale);
         Rect::from_xywh(c.left + self.inset, top, c.width() - 2 * self.inset, self.thumb_h)
     }
 
@@ -142,9 +157,14 @@ impl Layout {
         Rect::from_xywh(c.left + self.inset, c.top + self.inset, c.width() - 2 * self.inset, self.row_h)
     }
 
+    /// The size of everything on a card but its picture, relative to the design's: the picture's own size up to 1, then 1.
+    pub fn chrome(&self) -> f32 {
+        self.factor.min(1.0)
+    }
+
     /// The small icon's side, device px.
     pub fn small_icon(&self) -> i32 {
-        px(20.0 * self.factor, self.scale)
+        px(20.0 * self.chrome(), self.scale)
     }
 
     /// The large icon shown in place of the picture of a minimized window, device px.
@@ -182,32 +202,46 @@ mod tests {
     const QHD: Rect = Rect::new(0, 0, 2560, 1392);
 
     #[test]
-    fn a_few_windows_make_one_row_at_full_size() {
+    fn a_few_windows_make_one_row_with_pictures_as_large_as_windows_own() {
         let l = plan(4, FHD, 1.0);
         assert_eq!((l.cols, l.rows, l.visible), (4, 1, 4));
-        assert_eq!(l.factor, 1.0);
-        assert_eq!(l.card(0).width(), 224);
-        assert_eq!(l.card(0).height(), 176);
+        assert_eq!(l.factor, MAX_FACTOR);
+        // 224 + 204 x 0.9 and 176 + 124 x 0.9: about Windows' own cards (450 px wide on this screen)
+        assert_eq!((l.card(0).width(), l.card(0).height()), (408, 288));
+        assert_eq!(l.picture(0).width(), 388);
     }
 
     #[test]
-    fn twelve_windows_fit_at_full_size_on_an_ordinary_monitor() {
+    fn only_the_picture_grows_beyond_the_design() {
+        let l = plan(2, FHD, 1.0);
+        assert_eq!((l.label(0).height(), l.small_icon(), l.chrome()), (24, 20, 1.0), "the row, its icon and its text keep their size");
+        assert_eq!(l.picture(0).top - l.card(0).top, 10 + 24 + 6);
+        // at or below the design's size the whole card scales, as before
+        let many = plan(40, FHD, 1.0);
+        assert!(many.factor < 1.0);
+        assert_eq!(many.chrome(), many.factor);
+        assert_eq!(many.card(0).width(), px(CARD_W * many.factor, 1.0));
+    }
+
+    #[test]
+    fn twelve_windows_fit_at_the_designs_size_or_larger_on_an_ordinary_monitor() {
         for (work, scale) in [(FHD, 1.0), (QHD, 1.0), (Rect::new(0, 0, 2880, 1560), 1.5), (QHD, 1.25)] {
             let l = plan(12, work, scale);
-            assert_eq!(l.factor, 1.0, "12 windows on {work:?} at {scale}");
+            assert!(l.factor >= 1.0, "12 windows on {work:?} at {scale}: {}", l.factor);
             assert_eq!(l.visible, 12);
             assert!(work.covers(&l.window), "{:?} in {work:?}", l.window);
         }
+        assert_eq!(plan(8, FHD, 1.0).factor, MAX_FACTOR, "8 still get the largest pictures");
     }
 
     #[test]
     fn rows_are_evened_out() {
-        // 1920 wide: 7 columns would fit; 12 windows are two rows of 6, not 7 and 5
-        let l = plan(12, FHD, 1.0);
-        assert_eq!((l.cols, l.rows), (6, 2));
-        // 8 on a wide monitor: one row if it fits
-        let l = plan(8, QHD, 1.0);
-        assert_eq!((l.cols, l.rows), (8, 1));
+        // 1920 wide: 4 of the largest cards fit in a row; 6 windows are two rows of 3, not 4 and 2
+        let l = plan(6, FHD, 1.0);
+        assert_eq!((l.cols, l.rows), (3, 2));
+        // a wide monitor: one row if it fits
+        let l = plan(5, QHD, 1.0);
+        assert_eq!((l.cols, l.rows), (5, 1));
     }
 
     #[test]
@@ -271,25 +305,24 @@ mod tests {
 
     #[test]
     fn a_short_last_row_is_centred() {
-        // 7 cards, 4 columns -> rows of 4 and 3 (7 on a width that fits 4)
+        // 7 cards on a width that fits 3 of them: rows of 3, 3 and 1
         let work = Rect::new(0, 0, 1100, 1000);
         let l = plan(7, work, 1.0);
-        assert_eq!(l.cols, 4);
-        let first_row_left = l.card(0).left;
-        let last_row_left = l.card(4).left;
-        assert!(last_row_left > first_row_left, "{last_row_left} vs {first_row_left}");
+        assert_eq!((l.cols, l.rows), (3, 3));
+        let last = (l.rows - 1) * l.cols;
+        assert!(l.card(last).left > l.card(0).left, "{} vs {}", l.card(last).left, l.card(0).left);
         // symmetric: the space left of the row equals the space right of it
-        let client_w = l.window.width();
-        let left_space = l.card(4).left;
-        let right_space = client_w - l.card(6).right;
+        let left_space = l.card(last).left;
+        let right_space = l.window.width() - l.card(l.visible - 1).right;
         assert!((left_space - right_space).abs() <= 1, "{left_space} vs {right_space}");
     }
 
     #[test]
     fn at_150_percent_the_numbers_scale_once() {
         let l = plan(3, Rect::new(0, 0, 2880, 1500), 1.5);
-        assert_eq!(l.card(0).width(), 336);
-        assert_eq!(l.card(0).height(), 264);
+        assert_eq!(l.factor, MAX_FACTOR);
+        assert_eq!((l.card(0).width(), l.card(0).height()), (611, 431), "407.6 x 287.6 logical px, at 150 %");
+        assert_eq!(l.label(0).height(), 36);
         assert_eq!(l.window_logical().0, l.window.width() as f32 / 1.5);
     }
 

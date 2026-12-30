@@ -629,7 +629,7 @@ impl Render for SwitcherView {
         let wash = if self.dark { with_alpha(rgb(0xFFFFFF).into(), 0.07) } else { with_alpha(rgb(0x000000).into(), 0.06) };
         let letterbox = if self.dark { with_alpha(rgb(0x000000).into(), 0.28) } else { with_alpha(rgb(0x000000).into(), 0.10) };
         let selected = self.session.selected();
-        let font = (12.0 * self.layout.factor).max(10.0);
+        let font = (12.0 * self.layout.chrome()).max(10.0);
 
         let mut root = div()
             .id("switcher")

@@ -260,11 +260,11 @@ mod tests {
         let all: Vec<SwitchItem> = (1..=12).map(|i| item(i, "g")).collect();
         let mut s = Session::open(all, Scope::AllWindows, false);
         let layout = plan(12, Rect::new(0, 0, 1920, 1032), 1.0);
-        assert_eq!(layout.cols, 6);
+        assert_eq!(layout.cols, 4);
         s.fit(&layout);
         assert_eq!(s.selected(), Some(1));
         s.apply(Effect::Move(Dir::Down));
-        assert_eq!(s.selected(), Some(7), "one row down is six cards on");
+        assert_eq!(s.selected(), Some(5), "one row down is four cards on");
     }
 
     /// Closing from the switcher: the card goes, the selection stays at its place (the next window), the last card's close moves

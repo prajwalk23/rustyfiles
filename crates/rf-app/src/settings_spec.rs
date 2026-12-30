@@ -906,6 +906,9 @@ pub(crate) enum Needs {
     WinKey,
     /// The dock runs with our Alt+Tab (`shell_own_switcher`, the Alt+Tab page's hero since M28): how our switcher looks and works.
     Switcher,
+    /// The same, and the dock's pop-ups have glass (`dock::host::popups_glassy`): the switcher's own glass switch changes nothing
+    /// with a flat Dock, in performance mode or with a followed theme without glass.
+    SwitcherGlass,
     /// The dock runs and takes the programs' tray icons (`shell_tray_host`, M28): with no tray host there are no icons to arrange.
     TrayHost,
     /// The dock runs with Start and the apps side by side ("Everything at the left" or "Start and search in the middle"): the
@@ -918,6 +921,19 @@ pub(crate) enum Needs {
     AsShellNoHistory,
     /// The dock runs in separate-islands layout (not One island or Always one bar).
     SeparateIslands,
+}
+
+/// Whether the dock's pop-ups get glass (never on Linux, which has no Dock).
+fn popups_glassy(s: &Settings) -> bool {
+    #[cfg(windows)]
+    {
+        crate::dock::popups_glassy(s)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+        false
+    }
 }
 
 /// Whether rustyfiles is the Windows shell (never on Linux, which has no Dock).
@@ -945,6 +961,7 @@ impl Needs {
             Needs::OwnStart => s.dock_enabled && s.dock_own_start,
             Needs::WinKey => s.dock_enabled && s.dock_own_start && s.shell_win_key,
             Needs::Switcher => s.dock_enabled && s.shell_own_switcher,
+            Needs::SwitcherGlass => s.dock_enabled && s.shell_own_switcher && popups_glassy(s),
             Needs::TrayHost => s.dock_enabled && s.shell_tray_host,
             Needs::StartBeside => s.dock_enabled && (s.dock_apps_left || s.dock_left_centre),
             Needs::AsShell => as_shell(),
@@ -966,7 +983,16 @@ impl Needs {
             }),
             Needs::Switcher => Some(|s| s.shell_own_switcher = true),
             Needs::TrayHost => Some(|s| s.shell_tray_host = true),
-            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands => None,
+            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::SwitcherGlass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands => None,
+        }
+    }
+
+    /// The need to explain now, with these settings: of two, the first that is not met (the switcher's glass needs our switcher
+    /// before the Dock's glass, and then its Turn on is the switcher's).
+    pub(crate) fn shown(self, s: &Settings) -> Needs {
+        match self {
+            Needs::SwitcherGlass if !Needs::Switcher.met(s) => Needs::Switcher,
+            need => need,
         }
     }
 
@@ -985,6 +1011,7 @@ impl Needs {
             Needs::OwnStart => t!("Windows'un Başlat menüsü seçili: bu ayar yalnızca “rustyfiles Başlat menüsünü kullan” açıkken işe yarar."),
             Needs::WinKey => t!("Windows tuşu rustyfiles Başlat'ını açmıyor: bu ayar yalnızca “rustyfiles Başlat menüsünü kullan” ve “Windows tuşu rustyfiles Başlat'ını açsın” açıkken işe yarar."),
             Needs::Switcher => t!("Alt+Tab Windows'unkini açıyor: bu ayar yalnızca “Alt+Tab rustyfiles'ın pencere değiştiricisini açsın” açıkken işe yarar."),
+            Needs::SwitcherGlass => t!("Dock düz, performans kipinde ya da camsız bir temada: Alt+Tab da Dock'un diğer açılır panelleri gibi camsız açılır. Bu ayar yalnızca Dock camken işe yarar."),
             Needs::TrayHost => t!("Programların tepsi simgeleri Dock'ta değil: bu ayar yalnızca “Programların tepsi simgeleri Dock'ta” açıkken işe yarar."),
             Needs::SeparateIslands => t!("Bu ayar yalnızca ayrı adalar düzeninde geçerlidir; Tek ada veya Her zaman tek çubuk seçiliyken kullanılamaz."),
         }
@@ -1727,6 +1754,22 @@ pub(crate) fn struct_fields() -> Vec<&'static str> {
 pub(crate) mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+
+    /// The switcher's own glass switch is greyed while nothing it could change is there: Windows' Alt+Tab chosen, or a Dock whose
+    /// pop-ups have no glass (the user switched it on and off with the flat Dock on and saw no change).
+    #[cfg(windows)]
+    #[test]
+    fn the_switchers_glass_needs_our_switcher_and_a_dock_with_glass() {
+        let on = Settings { dock_enabled: true, shell_own_switcher: true, dock_opaque: false, dock_performance: false, ..Default::default() };
+        assert!(Needs::SwitcherGlass.met(&on));
+        assert!(!Needs::SwitcherGlass.met(&Settings { dock_opaque: true, ..on.clone() }), "a flat Dock");
+        assert!(!Needs::SwitcherGlass.met(&Settings { dock_performance: true, ..on.clone() }), "performance mode");
+        assert!(!Needs::SwitcherGlass.met(&Settings { shell_own_switcher: false, ..on.clone() }), "Windows' Alt+Tab");
+        assert!(!Needs::SwitcherGlass.reason().is_empty());
+        // with our switcher off, that is what the row says, and its Turn on is the switcher's
+        assert_eq!(Needs::SwitcherGlass.shown(&Settings { shell_own_switcher: false, ..on.clone() }), Needs::Switcher);
+        assert_eq!(Needs::SwitcherGlass.shown(&Settings { dock_opaque: true, ..on }), Needs::SwitcherGlass);
+    }
 
     /// Guard 1 of the design (5.2): every field of `Settings` has exactly one home in the table, and the table names nothing
     /// else. A new field fails here until it is placed.

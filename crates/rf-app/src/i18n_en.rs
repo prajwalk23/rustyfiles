@@ -2884,6 +2884,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Açıkken Alt+` (Tab'ın üstündeki tuş) yalnızca öndeki uygulamanın pencerelerini gösteren değiştiriciyi açmaz: tuş öndeki programa ve diğer kısayollara gider. Alt+Tab değişmez.", "When on, Alt+` (the key above Tab) does not open the switcher with only the front app's windows: the key goes to the program in front and to other shortcuts. Alt+Tab is not changed."),
     ("Alt+Tab açıkken fareyle üzerine gelinen kart seçilir ve Alt bırakılınca o pencereye geçilir. Kapalıyken fare kartı yalnızca aydınlatır, seçim tuşlarda kalır.", "While Alt+Tab is open, hovering over a card selects it, and releasing Alt switches to that window. When off, hovering only highlights the card and you choose with the keys."),
     ("Değiştiricinin arkasında cam", "Glass behind the switcher"),
+    ("Dock düz, performans kipinde ya da camsız bir temada: Alt+Tab da Dock'un diğer açılır panelleri gibi camsız açılır. Bu ayar yalnızca Dock camken işe yarar.", "The Dock is flat, in performance mode or follows a theme without glass: Alt+Tab opens without glass, like the Dock's other pop-ups. This setting only works while the Dock has glass."),
     ("Açıkken Alt+Tab paneli sıvı camla açılır. Kapalıyken panel düz ve opak bir zeminle açılır: cam da yok, saydamlık da yok.", "While on, the Alt+Tab panel opens on liquid glass. Off, it opens on a solid opaque panel instead: no glass and no transparency."),
     ("Dock'tan kaldır", "Remove from the dock"),
     ("Yalnızca bu ekrana sabitle", "Pin to this screen only"),

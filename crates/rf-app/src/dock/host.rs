@@ -180,6 +180,27 @@ pub fn follows_app_theme(s: &Settings) -> bool {
     s.dock_bar_app_theme && !s.dock_unified && s.dock_backdrop_always && s.dock_maximized_backdrop.is_on()
 }
 
+/// The islands are plain because the followed theme has no glass (`Prefs::theme_solid`).
+fn theme_solid(s: &Settings) -> bool {
+    follows_app_theme(s)
+        && (s.theme == crate::settings::ThemePref::Black
+            || s.backdrop == crate::settings::BackdropPref::Solid
+            || s.dock_maximized_backdrop == crate::settings::DockMaximizedBackdrop::Solid)
+}
+
+/// The dock's pop-ups get no glass because the followed theme's backdrop is not glass (`Prefs::popup_no_glass`).
+fn popup_no_glass(s: &Settings) -> bool {
+    follows_app_theme(s) && s.backdrop != crate::settings::BackdropPref::Glass
+}
+
+/// Whether the dock's pop-ups, Alt+Tab's switcher among them, get glass with these settings (`glass_watch::PopupGlass::flat_or`):
+/// not with a flat Dock or in performance mode, nor with a followed theme that has none. The moments the islands go plain under a
+/// maximized window are left out: the glass comes back with the window. Settings reads it to say why the switcher's own glass switch
+/// does nothing then (the user switched it on and off and saw no change, with the flat Dock on).
+pub fn popups_glassy(s: &Settings) -> bool {
+    !(s.dock_opaque || s.dock_performance || theme_solid(s) || popup_no_glass(s))
+}
+
 impl Prefs {
     pub fn of(s: &Settings) -> Prefs {
         let app_theme = follows_app_theme(s);
@@ -222,11 +243,8 @@ impl Prefs {
             window_titles: super::thin::titles_wanted(s),
             opacity: s.dock_opacity.map(|v| v.min(100)),
             app_theme,
-            theme_solid: app_theme
-                && (s.theme == crate::settings::ThemePref::Black
-                    || s.backdrop == crate::settings::BackdropPref::Solid
-                    || s.dock_maximized_backdrop == crate::settings::DockMaximizedBackdrop::Solid),
-            popup_no_glass: app_theme && s.backdrop != crate::settings::BackdropPref::Glass,
+            theme_solid: theme_solid(s),
+            popup_no_glass: popup_no_glass(s),
             radius: s.dock_corner_radius,
             edge_gap: s.dock_edge_gap,
             icon_gap: s.dock_icon_gap,

@@ -1445,7 +1445,7 @@ fn alt_tab_rows() -> Vec<Entry> {
             "dock-switcher-glass",
             "dock_switcher_glass",
             AltTab,
-            Needs::Switcher,
+            Needs::SwitcherGlass,
             L::Layers,
             t!("Değiştiricinin arkasında cam"),
             Some(t!("Açıkken Alt+Tab paneli sıvı camla açılır. Kapalıyken panel düz ve opak bir zeminle açılır: cam da yok, saydamlık da yok.")),
@@ -1837,7 +1837,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
                 // (the two shell keys: outside shell mode that is the reason, with the Dock on or off)
                 Needs::AsShell | Needs::AsShellNoHistory if !shell_holds_dock => Needs::AsShell,
                 Needs::AsShellNoHistory => e.needs,
-                need if s.dock_enabled => need,
+                need if s.dock_enabled => need.shown(s),
                 _ => Needs::DockOn,
             };
             if why == Needs::DockOn && e.section.sub() != crate::settings_nav::Sub::DockGeneral {
@@ -2693,7 +2693,7 @@ mod tests {
         for e in entries().iter().filter(|e| e.section == Section::AltTab && e.field != "shell_own_switcher") {
             assert_eq!(e.state(&off), RowState::Inert, "{}", e.field);
             let mut fixed = off.clone();
-            (e.needs.fix().expect("a Turn on"))(&mut fixed);
+            (e.needs.shown(&off).fix().expect("a Turn on"))(&mut fixed);
             assert_eq!(e.state(&fixed), RowState::Live, "{}", e.field);
         }
     }
@@ -2910,7 +2910,7 @@ mod tests {
                 assert!(e.needs.met(&off), "the switch that starts the dock must work while the dock is off");
                 assert_eq!(e.state(&off), RowState::Live);
             } else {
-                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands), "{}", e.field);
+                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::SwitcherGlass | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands), "{}", e.field);
                 assert!(!e.needs.met(&off), "{} must not be usable while the dock is off", e.field);
                 assert!(e.needs.met(&on));
                 assert!(!e.needs.reason().is_empty());

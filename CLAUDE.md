@@ -36,6 +36,11 @@ lists), no Linux check and no `cargo-deny` run.
 For every new release, change only the fourth number of the version, `x.x.x.N`: after `1.3.5` comes `1.3.5.1`, then
 `1.3.5.2`. Leave the first three numbers alone unless the user asks to change them.
 
+- **Write the release notes before tagging**, following [docs/release-notes.md](docs/release-notes.md), from everything in
+  `git log <last tag>..HEAD`. Save them to a file outside the repository and show them in chat, then tag. When the release
+  workflow has finished, put them on the release (`gh release edit <tag> -R prajwalk23/rustyfiles --notes-file <file>`),
+  keeping whatever the workflow added from `<!-- virustotal -->` down. This is the fork's exception to "never edit a
+  release yourself" in AGENTS.md.
 - The release is the git tag: `git tag v1.3.5.1`, then push the tag. `Cargo.toml` stays at three numbers (Cargo refuses four).
 - Velopack refuses four numbers too, so `.github/workflows/release.yml` packs `v1.3.5.1` as `1.3.6001`
   (`(third + 1) * 1000 + fourth`) and `shown_version` in `crates/rf-app/src/installer.rs` turns it back for display. Change

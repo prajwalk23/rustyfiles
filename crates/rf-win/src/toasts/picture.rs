@@ -10,10 +10,11 @@
 //!
 //! PRIVACY: a picture's path is the user's. It is never logged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{Toast, activate, now_unix};
@@ -41,11 +42,24 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 /// When the user last dismissed Snipping Tool's notification here: older screenshots do not come back with the next one.
 static DISMISSED: AtomicI64 = AtomicI64::new(0);
 
+/// Whether a notification of `app_id` carries earlier screenshots beside its own picture.
+pub(super) fn has_shots(app_id: &str) -> bool {
+    app_id.starts_with(SNIPPING)
+}
+
 /// The user removed or opened a notification of `app_id`.
 pub fn dismissed(app_id: &str) {
     if app_id.starts_with(SNIPPING) {
         DISMISSED.store(now_unix(), Ordering::Relaxed);
     }
+}
+
+/// Earlier screenshots the user took out of the list. In memory only: the paths are the user's.
+static HIDDEN: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// Leaves these earlier screenshots out of the list and of the bell's count from now on.
+pub fn hide(paths: &[PathBuf]) {
+    HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).extend(paths.iter().cloned());
 }
 
 fn is_picture(path: &Path) -> bool {
@@ -166,8 +180,11 @@ impl Cache {
                 }
             }
         }
+        let hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
         for t in toasts {
             t.pictures = self.0.get(&t.id).cloned().unwrap_or_default();
+            // (a notification's own picture, `created` 0, goes only with the notification)
+            t.pictures.retain(|p| p.created == 0 || !hidden.contains(&p.path));
         }
     }
 }

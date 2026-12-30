@@ -157,12 +157,6 @@ pub fn dot_visible(access: Access, count: usize) -> bool {
     access.may_read() && count > 0
 }
 
-/// How many of the listed notifications the panel can show. An item Windows will not hand over or will not give a number for is
-/// left out of the panel so the bell leaves it out of its count too and the two cannot disagree (issue 4843).
-pub fn readable_count(ids: impl Iterator<Item = Option<u32>>) -> usize {
-    ids.filter(|id| id.is_some()).count()
-}
-
 // ------------------------------------------------------------------ a made-up list, for trying the panel
 
 /// `RUSTYFILES_TOASTS_FAKE` makes the reader answer with a MADE-UP state instead of asking Windows, so the panel can be tried (and its
@@ -243,43 +237,63 @@ impl Snapshot {
 
 // ------------------------------------------------------------------ grouping and order
 
-/// Notifications of one program with no other program's between them in time, newest first.
+/// One card of the list: notification `toast` itself (`shot` 0), or the earlier screenshot `Toast::pictures[shot]` it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card {
+    /// Index into the list that was grouped.
+    pub toast: usize,
+    pub shot: usize,
+}
+
+impl Card {
+    /// When what the card shows arrived, or (an earlier screenshot) was taken.
+    pub fn created(self, toasts: &[Toast]) -> i64 {
+        let t = &toasts[self.toast];
+        t.pictures.get(self.shot).filter(|_| self.shot > 0).map_or(t.created, |p| p.created)
+    }
+}
+
+/// How many cards the list has, which is what the bell says: an earlier screenshot is a card too, though Windows keeps only one
+/// notification for all of Snipping Tool's.
+pub fn card_count(toasts: &[Toast]) -> usize {
+    toasts.iter().map(|t| t.pictures.len().max(1)).sum()
+}
+
+/// Cards of one program with no other program's between them in time, newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub app_id: String,
     pub app: String,
-    /// Indices into the list that was grouped.
-    pub items: Vec<usize>,
+    pub cards: Vec<Card>,
 }
 
 pub fn group_key(t: &Toast) -> String {
     if t.app_id.trim().is_empty() { t.app.trim().to_lowercase() } else { t.app_id.trim().to_lowercase() }
 }
 
-fn newest_first(a: &Toast, b: &Toast) -> std::cmp::Ordering {
-    b.created.cmp(&a.created).then(b.id.cmp(&a.id))
-}
-
-/// Newest first, and one program's notifications that follow each other there are one group: another program's arriving between
-/// them starts a new one, however much or little time lies between. Equal times are told apart by the id (the later one is newer), so
-/// the order never depends on the order Windows listed them in.
+/// Newest first, card by card, and one program's cards that follow each other there are one group: another program's arriving
+/// between them starts a new one, however much or little time lies between. An earlier screenshot takes its own place in time, not
+/// its notification's. Equal times are told apart by the id (the later one is newer), so the order never depends on the order
+/// Windows listed them in.
 pub fn group(toasts: &[Toast]) -> Vec<Group> {
-    let mut order: Vec<usize> = (0..toasts.len()).collect();
-    order.sort_by(|&a, &b| newest_first(&toasts[a], &toasts[b]));
+    let mut order: Vec<Card> = (0..toasts.len()).flat_map(|i| (0..toasts[i].pictures.len().max(1)).map(move |shot| Card { toast: i, shot })).collect();
+    order.sort_by(|a, b| b.created(toasts).cmp(&a.created(toasts)).then(toasts[b.toast].id.cmp(&toasts[a.toast].id)).then(a.shot.cmp(&b.shot)));
     let mut groups: Vec<(String, Group)> = Vec::new();
-    for i in order {
-        let key = group_key(&toasts[i]);
+    for card in order {
+        let t = &toasts[card.toast];
+        let key = group_key(t);
         match groups.last_mut() {
-            Some((k, g)) if *k == key => g.items.push(i),
-            _ => groups.push((key, Group { app_id: toasts[i].app_id.clone(), app: toasts[i].app.clone(), items: vec![i] })),
+            Some((k, g)) if *k == key => g.cards.push(card),
+            _ => groups.push((key, Group { app_id: t.app_id.clone(), app: t.app.clone(), cards: vec![card] })),
         }
     }
     groups.into_iter().map(|(_, g)| g).collect()
 }
 
-/// The ids in the order they are drawn (group after group): what the keyboard walks along.
+/// The ids in the order they are drawn (group after group), each once: what "clear all" takes away, from the top down.
 pub fn draw_order(toasts: &[Toast], groups: &[Group]) -> Vec<u32> {
-    groups.iter().flat_map(|g| g.items.iter().map(|&i| toasts[i].id)).collect()
+    let mut seen = std::collections::HashSet::new();
+    groups.iter().flat_map(|g| g.cards.iter().map(|c| toasts[c.toast].id)).filter(|id| seen.insert(*id)).collect()
 }
 
 // ------------------------------------------------------------------ the three-line clamp
@@ -481,6 +495,8 @@ impl RemoveWatch {
 pub const HINT_MIN_GAP: Duration = Duration::from_secs(3);
 pub const HINT_SETTLE: Duration = Duration::from_millis(800);
 pub const HINT_BURST_CAP: Duration = Duration::from_secs(3);
+/// How often the dot looks at the database files' times and sizes beside the folder watch.
+pub const HINT_STAMP_EVERY: Duration = Duration::from_secs(2);
 /// The longest gap the reads slow down to while the folder keeps changing and the count does not (see [`HintTimer::read_done`]).
 pub const HINT_MAX_GAP: Duration = Duration::from_secs(60);
 /// How long after a read that wrote to the notification folder its own folder-change echo is ignored (covers `watch_dir`'s 300 ms
@@ -746,13 +762,6 @@ mod tests {
     }
 
     #[test]
-    fn the_bell_counts_only_what_the_panel_can_show() {
-        assert_eq!(readable_count([Some(1), None, Some(2)].into_iter()), 2);
-        assert_eq!(readable_count([None, None].into_iter()), 0);
-        assert_eq!(readable_count(std::iter::empty::<Option<u32>>()), 0);
-    }
-
-    #[test]
     fn zero_content_toasts_and_blank_leading_elements_are_skipped() {
         // Edge toast with only newlines and tabs has no visible text.
         assert_eq!(toast_texts(["\n\t\t\t".into(), "\n\t\t".into()]), None);
@@ -835,12 +844,26 @@ mod tests {
         let g = group(&list);
         // by time: mail (300), news (250), chat (200), chat (100), mail (50): only the two of chat are neighbours
         assert_eq!(g.iter().map(|g| g.app.as_str()).collect::<Vec<_>>(), ["Mail", "News", "Chat", "Mail"]);
-        assert_eq!(g[2].items, vec![2, 0], "chat: id 3 (200) then id 1 (100)");
+        assert_eq!(g[2].cards.iter().map(|c| c.toast).collect::<Vec<_>>(), [2, 0], "chat: id 3 (200) then id 1 (100)");
         assert_eq!(draw_order(&list, &g), vec![2, 4, 3, 1, 5], "the latest first, whatever its program");
         // every item exactly once
-        let mut all: Vec<usize> = g.iter().flat_map(|g| g.items.clone()).collect();
+        let mut all: Vec<usize> = g.iter().flat_map(|g| g.cards.iter().map(|c| c.toast)).collect();
         all.sort_unstable();
         assert_eq!(all, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn an_earlier_screenshot_takes_its_own_place_in_time() {
+        let shot = |created| picture::Picture { path: std::path::PathBuf::from(format!("{created}.png")), created };
+        let mut snip = toast(1, "snip", "Snip", 400);
+        snip.pictures = vec![shot(0), shot(200), shot(100)];
+        let list = vec![snip, toast(2, "web", "Web", 300)];
+        let g = group(&list);
+        // the screenshot just taken, then the other program's, then the older screenshots as one stack
+        assert_eq!(g.iter().map(|g| g.app.as_str()).collect::<Vec<_>>(), ["Snip", "Web", "Snip"]);
+        assert_eq!(g[2].cards, [Card { toast: 0, shot: 1 }, Card { toast: 0, shot: 2 }]);
+        assert_eq!(draw_order(&list, &g), [1, 2], "each notification once");
+        assert_eq!(card_count(&list), 4, "the bell counts what the panel shows");
     }
 
     #[test]

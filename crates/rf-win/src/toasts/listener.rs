@@ -4,7 +4,7 @@
 //! [`watch`] is the open panel's: it reads the list at once and then waits on Windows' notification folder (falling back to
 //! [`super::POLL_EVERY`] while waiting for access, confirming a removal, in made-up mode, or when the folder cannot be watched),
 //! and tells its callback only when what it read differs from what it told last. It also does what the user asks of it: remove one
-//! notification, clear the list. [`count_now`] is the closed bell's one-off read for the dot: it keeps nothing but a number.
+//! notification, clear the list. [`count_now`] is the closed bell's one-off read for the dot: it keeps no text.
 //!
 //! The access is read with `GetAccessStatus()` and the list is read only when that says `Allowed`. The call that shows a consent
 //! prompt is never made (see the notes in `super`). Every property of every item is read with its own error check: a program whose
@@ -20,7 +20,7 @@ use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
 use super::picture;
-use super::{Access, Fake, HR_NOT_FOUND, HintTimer, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, batch_refused, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, remove_burst_due, take_turn, unix_from_ticks};
+use super::{Access, Fake, HR_NOT_FOUND, HintTimer, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, batch_refused, fake_from_env, fake_toasts, now_unix, panel_wait, removal_enabled, remove_burst_due, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
 
 enum Msg {
@@ -425,24 +425,30 @@ fn has_visible_text(n: &UserNotification) -> bool {
     false
 }
 
-/// The number of notifications in the list, for the bell's dot, read once on the calling thread (a worker; it starts COM as MTA).
-/// `None` when the list cannot be read; `Some((access, n))` otherwise. The notifications themselves are dropped at once.
-pub fn count_now() -> Option<(Access, usize)> {
+/// The list as the bell's dot needs it, read once on the calling thread (a worker; it starts COM as MTA): each notification's
+/// number and its program's id, and NO text. The id is what says which ones carry earlier screenshots, so that the dot can count
+/// their cards too (`picture::Cache::fill`). `None` when the list cannot be read.
+pub(super) fn count_now() -> Option<(Access, Vec<Toast>)> {
     if let Some(f) = fake_from_env() {
         let s = fake_snapshot(f, &fake_toasts(now_unix()));
-        return Some((s.access, s.toasts.len()));
+        return Some((s.access, s.toasts));
     }
     init_mta();
     let l = UserNotificationListener::Current().ok()?;
     let access = access_of(raw_access(&l));
     if !access.may_read() {
-        return Some((access, 0));
+        return Some((access, Vec::new()));
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
     let n = list.Size().ok()?;
     // The panel leaves out an item it cannot read, cannot get a number for, or that has no visible text.
     // The badge counts those same items and no others so the two cannot disagree (issues 4843, 5189).
-    Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().filter(has_visible_text).and_then(|item| item.Id().ok())))))
+    let listed = (0..n).filter_map(|i| list.GetAt(i).ok().filter(has_visible_text)).filter_map(|item| {
+        let id = item.Id().ok()?;
+        let app_id = item.AppInfo().and_then(|info| info.AppUserModelId()).map(|s| s.to_string()).unwrap_or_default();
+        Some(Toast { id, app_id, app: String::new(), title: String::new(), body: String::new(), created: 0, pictures: Vec::new() })
+    });
+    Some((access, listed.collect()))
 }
 
 /// Removes a single notification from Windows' list on the calling worker thread (starting COM as MTA).

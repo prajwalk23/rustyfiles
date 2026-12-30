@@ -130,28 +130,33 @@ fn list(groups: usize, items: usize, shots: usize) -> f32 {
 
 // ------------------------------------------------------------------ stacks
 
-/// One card of the list: notification `toast` itself (`shot` 0), or the earlier screenshot `Toast::pictures[shot]` it carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Card {
-    pub toast: usize,
-    pub shot: usize,
+pub use rf_win::toasts::Card;
+
+/// The cards of the stacks the user has opened, by their notification's number and their own time: one notification's cards can
+/// lie in several stacks, and its screenshots move up a place when others are taken out.
+pub type Open = HashSet<(u32, i64)>;
+
+/// What tells a card apart in [`Open`].
+pub fn key(c: Card, toasts: &[Toast]) -> (u32, i64) {
+    (toasts[c.toast].id, c.created(toasts))
 }
 
-/// The cards of a program, newest first.
-pub fn cards(g: &Group, toasts: &[Toast]) -> Vec<Card> {
-    g.items.iter().flat_map(|&i| (0..toasts[i].pictures.len().max(1)).map(move |shot| Card { toast: i, shot })).collect()
+/// Whether the user has opened this stack. A stack stays open when another card joins it or the one on top goes.
+pub fn is_open(g: &Group, toasts: &[Toast], open: &Open) -> bool {
+    g.cards.iter().any(|&c| open.contains(&key(c, toasts)))
 }
 
-/// Whether the user has opened this stack. `open` holds the ids of opened notifications, so a stack stays open when another
-/// joins it or the one on top goes.
-pub fn is_open(g: &Group, toasts: &[Toast], open: &HashSet<u32>) -> bool {
-    g.items.iter().any(|&i| open.contains(&toasts[i].id))
+/// The stack Left and Right act on for the keyboard's notification `id`: the one its own card is in, else (it stands alone) the
+/// first with its earlier screenshots. `true` beside it: its own card is in it.
+pub fn stack_of<'a>(groups: &'a [Group], toasts: &[Toast], id: u32) -> Option<(&'a Group, bool)> {
+    let g = groups.iter().find(|g| g.cards.len() > 1 && g.cards.iter().any(|c| toasts[c.toast].id == id))?;
+    Some((g, g.cards.iter().any(|c| c.shot == 0 && toasts[c.toast].id == id)))
 }
 
 /// The cards of a group that are drawn, and how many lie under the top one. A group with several is a stack until the user
 /// opens it: only its newest shows. `going`: a notification is on its way out; `gone`: it has finished leaving.
 pub fn shown(g: &Group, toasts: &[Toast], open: bool, going: impl Fn(u32) -> bool, gone: impl Fn(u32) -> bool) -> (Vec<Card>, usize) {
-    let mut all = cards(g, toasts);
+    let mut all = g.cards.clone();
     let total = all.len();
     // (a whole stack on its way out goes as one: the ones under the top do not show one after the other)
     if !open && total > 1 && all.iter().all(|c| going(toasts[c.toast].id)) {
@@ -167,7 +172,7 @@ pub fn shown(g: &Group, toasts: &[Toast], open: bool, going: impl Fn(u32) -> boo
 }
 
 /// The notifications the keyboard walks, in the order they are drawn (not those under a closed stack).
-pub fn order(groups: &[Group], toasts: &[Toast], open: &HashSet<u32>) -> Vec<u32> {
+pub fn order(groups: &[Group], toasts: &[Toast], open: &Open) -> Vec<u32> {
     groups.iter().flat_map(|g| shown(g, toasts, is_open(g, toasts, open), |_| false, |_| false).0).filter(|c| c.shot == 0).map(|c| toasts[c.toast].id).collect()
 }
 
@@ -177,12 +182,13 @@ pub fn cursor_on_top(groups: &[Group], toasts: &[Toast], order: &[u32], cursor: 
     if order.contains(&c) {
         return Some(c);
     }
-    let top = groups.iter().find(|g| g.items.iter().any(|&i| toasts[i].id == c)).and_then(|g| g.items.first()).map(|&i| toasts[i].id);
+    let own = |g: &&Group| g.cards.iter().any(|k| k.shot == 0 && toasts[k.toast].id == c);
+    let top = groups.iter().find(own).and_then(|g| g.cards.iter().find(|k| k.shot == 0)).map(|k| toasts[k.toast].id);
     top.or(Some(c))
 }
 
 /// What the list shows, counted. `has_picture`: whether a picture gets its place on the card (one that could not be read does not).
-pub fn content(groups: &[Group], toasts: &[Toast], open: &HashSet<u32>, has_picture: impl Fn(&Picture) -> bool) -> Content {
+pub fn content(groups: &[Group], toasts: &[Toast], open: &Open, has_picture: impl Fn(&Picture) -> bool) -> Content {
     let (mut items, mut shots, mut previews, mut edges) = (0, 0, 0, 0);
     for g in groups {
         let (cards, under) = shown(g, toasts, is_open(g, toasts, open), |_| false, |_| false);
@@ -248,7 +254,7 @@ pub fn step_cursor(order: &[u32], cursor: Option<u32>, down: bool) -> Option<u32
 
 /// The position of the notification `id` among the children of the list's column (each group's heading is a child, then its
 /// cards; a closed stack is one child), for scrolling the cursor into view.
-pub fn child_index(groups: &[Group], toasts: &[Toast], open: &HashSet<u32>, id: u32) -> Option<usize> {
+pub fn child_index(groups: &[Group], toasts: &[Toast], open: &Open, id: u32) -> Option<usize> {
     let mut at = 0;
     for g in groups {
         at += 1;
@@ -377,7 +383,7 @@ mod tests {
         let list = vec![toast(1, "a", 100), toast(2, "b", 300), toast(3, "a", 200)];
         let g = group(&list);
         // b (300): heading, id 2. a: heading, id 3 (200), id 1 (100)
-        let open: HashSet<u32> = [3].into();
+        let open: Open = [(3, 200)].into();
         assert_eq!(child_index(&g, &list, &open, 2), Some(1));
         assert_eq!(child_index(&g, &list, &open, 3), Some(3));
         assert_eq!(child_index(&g, &list, &open, 1), Some(4));
@@ -390,7 +396,7 @@ mod tests {
         let list = vec![toast(1, "a", 100), toast(2, "a", 300), toast(3, "a", 200), toast(4, "b", 50)];
         let g = group(&list);
         let none = HashSet::new();
-        let open: HashSet<u32> = [1].into();
+        let open: Open = [(1, 100)].into();
         let no = |_| false;
         assert_eq!(shown(&g[0], &list, false, no, no), (vec![Card { toast: 1, shot: 0 }], 2));
         assert_eq!(shown(&g[0], &list, true, no, no).0.len(), 3);
@@ -415,19 +421,36 @@ mod tests {
         let list = vec![t];
         let g = group(&list);
         assert_eq!(content(&g, &list, &HashSet::new(), |_| true), Content::List { groups: 1, items: 1, shots: 0, previews: 1, edges: 2 });
-        let open: HashSet<u32> = [7].into();
+        let open: Open = [(7, 100)].into();
         assert_eq!(content(&g, &list, &open, |_| true), Content::List { groups: 1, items: 1, shots: 3, previews: 4, edges: 0 });
         assert_eq!(content(&g, &list, &open, |p| p.created == 0), Content::List { groups: 1, items: 1, shots: 3, previews: 1, edges: 0 });
         assert_eq!(order(&g, &list, &open), [7], "the keyboard walks notifications, not their earlier screenshots");
     }
 
     #[test]
+    fn another_programs_notification_splits_earlier_screenshots_off_into_their_own_stack() {
+        let picture = |created| Picture { path: std::path::PathBuf::from(format!("{created}.png")), created };
+        let mut t = toast(7, "snip", 400);
+        t.pictures = vec![picture(0), picture(200), picture(100)];
+        let list = vec![t, toast(8, "web", 300)];
+        let g = group(&list);
+        assert_eq!(content(&g, &list, &HashSet::new(), |_| true), Content::List { groups: 3, items: 2, shots: 1, previews: 2, edges: 1 });
+        assert_eq!(order(&g, &list, &HashSet::new()), [7, 8]);
+        // Right on the screenshot just taken opens the older ones further down; Enter does not (they are not under it)
+        let (stack, own) = stack_of(&g, &list, 7).unwrap();
+        assert!(!own);
+        assert_eq!(key(stack.cards[0], &list), (7, 200));
+        assert!(is_open(stack, &list, &[(7, 200)].into()) && !is_open(&g[0], &list, &[(7, 200)].into()));
+        assert!(stack_of(&g, &list, 8).is_none());
+    }
+
+    #[test]
     fn a_stack_is_of_neighbours_in_time_and_stays_open_when_two_become_one() {
         let list = vec![toast(1, "a", 400), toast(2, "b", 300), toast(3, "a", 200), toast(4, "a", 100)];
         let g = group(&list);
-        assert_eq!(g.iter().map(|g| g.items.len()).collect::<Vec<_>>(), [1, 1, 2], "b lies between a's");
+        assert_eq!(g.iter().map(|g| g.cards.len()).collect::<Vec<_>>(), [1, 1, 2], "b lies between a's");
         // the lower stack is open; b goes, and a's become one, open as well
-        let open: HashSet<u32> = [3].into();
+        let open: Open = [(3, 200)].into();
         let left: Vec<Toast> = list.iter().filter(|t| t.id != 2).cloned().collect();
         let g = group(&left);
         assert_eq!(g.len(), 1);

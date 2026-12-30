@@ -3,13 +3,16 @@
 //! THE SIGNAL is a plain directory-change wait (`ReadDirectoryChangesW`, through `crate::watch`) on Windows' notification folder,
 //! `%LOCALAPPDATA%\Microsoft\Windows\Notifications`, where the notification database lives. A change there is only a HINT that the
 //! list may have changed: the worker then waits for the folder to settle ([`super::HINT_SETTLE`]), keeps at least
-//! [`super::HINT_MIN_GAP`] between two reads (the rule is [`super::read_at`], kept by [`HintTimer`]), and counts the list once. Nothing polls: with no change in the folder the thread
-//! sleeps in a channel and the only other wake-up is the panel closing. While the bell's panel is open the worker is paused ([`Dot::pause`]): the
+//! [`super::HINT_MIN_GAP`] between two reads (the rule is [`super::read_at`], kept by [`HintTimer`]), and counts the list once. The list is never polled.
+//! Beside the watch, the database files' times and sizes are looked at every [`super::HINT_STAMP_EVERY`]: Windows has been seen to
+//! report a write six seconds late, and a report that falls in a quiet window is dropped for good, so the dot stayed behind until
+//! the panel was opened. A difference from what the last read began with is one more hint. Not where our own reads write to the
+//! database (issue 824): there the watch alone is trusted. While the bell's panel is open the worker is paused ([`Dot::pause`]): the
 //! panel watches the folder itself, and a second read of the same list for a hint would only be waste. That every new notification touches the folder is an
 //! observation of the research and is not guaranteed by Windows; if the folder cannot be watched ([`Dot::hinted`] is false) the dot is only as
 //! fresh as the last time the panel was open, and the panel says what it saw when it closes ([`Dot::set`]).
 //!
-//! Only a COUNT is kept: the notifications read for it are dropped on the spot, with their texts.
+//! Only a COUNT is kept. No text is read into it, and what was looked up to count earlier screenshots (their files) stays on this thread.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -113,6 +116,9 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
         init_mta();
         let mut last: Option<DotCount> = None;
         let mut last_read: Option<Instant> = None;
+        // the database files as the last read found them, and the pictures looked up (once for each notification)
+        let mut seen = None;
+        let mut pictures = super::picture::Cache::default();
         // (the timer only decides WHEN; every wait below is the time it asks for, so a second hint inside the wait cannot shorten it)
         let mut timer = HintTimer::default();
         let tell = |c: DotCount, last: &mut Option<DotCount>| {
@@ -121,23 +127,34 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
                 *last = Some(c);
             }
         };
-        let read = |last_read: &mut Option<Instant>| -> (Option<DotCount>, Instant, bool) {
+        let mut read = |last_read: &mut Option<Instant>, seen: &mut Option<_>| -> (Option<DotCount>, Instant, bool) {
             let before = dir.as_deref().map(db_stamp);
-            let got = super::listener::count_now().map(|(access, count)| DotCount { access, count });
+            let listed = super::listener::count_now();
             let after = dir.as_deref().map(db_stamp);
+            // (from before the read: what is written while it runs is looked at again)
+            *seen = before;
+            let got = listed.map(|(access, toasts)| {
+                // (only Snipping Tool's notification is more cards than one: no other's is looked up)
+                let (mut shots, others): (Vec<_>, Vec<_>) = toasts.into_iter().partition(|t| super::picture::has_shots(&t.app_id));
+                if let Some(d) = dir.as_deref() {
+                    pictures.fill(&mut shots, d);
+                }
+                DotCount { access, count: super::card_count(&shots) + others.len() }
+            });
             let finished = Instant::now();
             *last_read = Some(finished);
             let may_read = got.is_some_and(|c| c.access.may_read());
             let wrote_self = may_read && matches!((before, after), (Some(a), Some(b)) if a != b);
             (got, finished, wrote_self)
         };
-        let (initial, finished, wrote_self) = read(&mut last_read);
+        let (initial, finished, wrote_self) = read(&mut last_read, &mut seen);
         if let Some(c) = initial {
             tell(c, &mut last);
         }
         log_notice("dot", timer.read_done(initial.is_some(), finished, wrote_self));
         loop {
-            let msg = match timer.due(last_read) {
+            let look = (dir.is_some() && !timer.self_writes()).then(|| Instant::now() + super::HINT_STAMP_EVERY);
+            let msg = match [timer.due(last_read), look].into_iter().flatten().min() {
                 None => match rx.recv() {
                     Ok(m) => Some(m),
                     Err(_) => break,
@@ -158,13 +175,19 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
                 }
                 Some(Msg::Hint(at)) => timer.hint(at),
                 Some(Msg::Pause(p)) => timer.set_paused(p, Instant::now()),
-                None => {
+                None if timer.due(last_read).is_some_and(|at| at <= Instant::now()) => {
                     let before = last;
-                    let (got, finished, wrote_self) = read(&mut last_read);
+                    let (got, finished, wrote_self) = read(&mut last_read, &mut seen);
                     if let Some(c) = got {
                         tell(c, &mut last);
                     }
                     log_notice("dot", timer.read_done(last != before, finished, wrote_self));
+                }
+                // (a look at the files; a hint the timer drops now is raised again at the next look)
+                None => {
+                    if !timer.self_writes() && dir.as_deref().map(db_stamp) != seen {
+                        timer.hint(Instant::now());
+                    }
                 }
             }
         }

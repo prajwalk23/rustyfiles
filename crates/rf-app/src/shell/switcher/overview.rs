@@ -4,6 +4,11 @@
 //! `rf_win::switcher::overview`'s, the desktops `rf_win::vdesk`'s; the pictures are DWM's, drawn over anything of ours.
 //!
 //! As with the Alt+Tab switcher, nothing exists while it is closed: the window is made at each opening.
+//!
+//! ON MORE THAN ONE SCREEN it opens on every one of them, each with the windows that are on that screen and its own row of desktops,
+//! as the user asked for: one view on the screen under the pointer showed every screen's windows, and the desktops' small screens
+//! only that one screen's. The view under the pointer has the keyboard, and a click on another takes it there; pointing at a desktop
+//! on any of them shows that desktop on all of them; whatever closes one closes all.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,8 +47,13 @@ const GHOST_W: f32 = 200.0;
 /// The side of a desktop's background picture as it is asked for.
 const WALLPAPER_PX: u32 = 384;
 
-struct Active(WindowHandle<OverviewView>);
+/// The open views, the one with the keyboard first.
+struct Active(Vec<WindowHandle<OverviewView>>);
 impl Global for Active {}
+
+fn views(cx: &App) -> Vec<WindowHandle<OverviewView>> {
+    cx.try_global::<Active>().map(|a| a.0.clone()).unwrap_or_default()
+}
 
 /// How it closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,72 +72,108 @@ pub fn is_open(cx: &App) -> bool {
     cx.has_global::<Active>()
 }
 
-/// Opens the task view on the monitor under the pointer; `keep` is the button that opened it (empty: none). True when it is open.
+/// Opens the task view on every screen, the one under the pointer with the keyboard; `keep` is the button that opened it (empty:
+/// none). True when it is open.
 pub fn open(keep: Rect, cx: &mut App) -> bool {
     if is_open(cx) {
         return true;
     }
     let started = Instant::now();
-    let Some(mon) = rf_win::switcher::monitor_at_cursor() else {
+    let Some(main) = rf_win::switcher::monitor_at_cursor() else {
         log::warn!("task view: no monitor under the pointer");
         return false;
     };
+    let screens = screens_from(main, rf_win::dock::monitors::displays().into_iter().map(|d| d.info).collect());
+    let world = World::read(&screens.iter().map(|m| m.handle).collect::<Vec<_>>());
+    let shown = world.current();
     let previous = rf_win::dock::foreground_root();
     let dark = rf_win::accent::system_is_dark();
     let blur = crate::settings::materials_available();
-    let display = DisplayId::new(mon.handle as u64);
-    let size_logical = size(px(mon.work.width() as f32 / mon.scale()), px(mon.work.height() as f32 / mon.scale()));
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(Some(display), size_logical, cx))),
-        display_id: Some(display),
-        titlebar: None,
-        focus: false,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: if blur { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
-        inactive_frame_interval: None,
-        ..Default::default()
-    };
-    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| OverviewView::new(mon, previous, dark, blur, keep, window, cx)));
-    let handle = match opened {
-        Ok(h) => h,
-        Err(e) => {
-            log::error!("task view: cannot make the window: {e:#}");
-            return false;
+    let mut opened: Vec<(WindowHandle<OverviewView>, isize, Rect)> = Vec::new();
+    for mon in screens {
+        let display = DisplayId::new(mon.handle as u64);
+        let size_logical = size(px(mon.work.width() as f32 / mon.scale()), px(mon.work.height() as f32 / mon.scale()));
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(Some(display), size_logical, cx))),
+            display_id: Some(display),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: if blur { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque },
+            inactive_frame_interval: None,
+            ..Default::default()
+        };
+        // (the first view that could be made has the keyboard and the watch)
+        let main = opened.is_empty();
+        let world = world.clone();
+        match cx.open_window_sync(opts, move |window, cx| cx.new(|cx| OverviewView::new(mon, main, world, shown, previous, dark, blur, keep, window, cx))) {
+            Ok(h) => {
+                if let Ok((hwnd, work)) = h.update(cx, |v, _, _| (v.hwnd, v.layout.window)) {
+                    opened.push((h, hwnd, work));
+                }
+            }
+            Err(e) => log::error!("task view: cannot make the window for a screen: {e:#}"),
         }
-    };
-    let Ok((hwnd, work)) = handle.update(cx, |v, _, _| (v.hwnd, v.layout.window)) else { return false };
-    cx.set_global(Active(handle));
+    }
+    if opened.is_empty() {
+        return false;
+    }
+    cx.set_global(Active(opened.iter().map(|o| o.0).collect()));
     // (showing and focusing a window send it messages: from a task, with nothing borrowed)
     cx.spawn(async move |cx| {
-        rf_win::window::set_dark_mode(hwnd, dark);
-        rf_win::switcher::mark_shell_window(hwnd);
-        geo::show_at(hwnd, work);
-        // (twice, for a monitor of another scale than the one the window was made at: issue 282)
-        geo::show_at(hwnd, work);
-        rf_win::window::bring_to_front_quietly(hwnd);
+        // (the one with the keyboard last, so that it ends up in front)
+        for &(_, hwnd, work) in opened.iter().rev() {
+            rf_win::window::set_dark_mode(hwnd, dark);
+            rf_win::switcher::mark_shell_window(hwnd);
+            geo::show_at(hwnd, work);
+            // (twice, for a monitor of another scale than the one the window was made at: issue 282)
+            geo::show_at(hwnd, work);
+        }
+        rf_win::window::bring_to_front_quietly(opened[0].1);
         cx.update(|cx| {
-            let _ = handle.update(cx, |v, window, cx| v.on_shown(window, cx));
+            for (h, _, _) in &opened {
+                let _ = h.update(cx, |v, window, cx| v.on_shown(window, cx));
+            }
         });
-        log::info!("task view: opened in {:?}", started.elapsed());
+        log::info!("task view: opened on {} screen(s) in {:?}", opened.len(), started.elapsed());
     })
     .detach();
     true
 }
 
+/// The screens to open on: `main` (the one under the pointer) first, then the others in the order given. `main` is there even when
+/// the list of screens leaves it out, and no screen is there twice.
+fn screens_from(main: MonitorInfo, all: Vec<MonitorInfo>) -> Vec<MonitorInfo> {
+    let mut out = vec![main];
+    for m in all {
+        if !out.iter().any(|o| o.handle == m.handle) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// The next card (Win+Tab again with no Explorer, as the switcher there does, issue 4366).
 pub fn step(cx: &mut App) {
-    let Some(handle) = cx.try_global::<Active>().map(|a| a.0) else { return };
+    let Some(handle) = views(cx).first().copied() else { return };
     let _ = handle.update(cx, |v, _, cx| v.step(false, cx));
 }
 
 /// Closes it. Does nothing when it is closed.
 pub fn close(how: Exit, cx: &mut App) {
-    let Some(handle) = cx.try_global::<Active>().map(|a| a.0) else { return };
+    let Some(handles) = cx.try_global::<Active>().map(|a| a.0.clone()) else { return };
     cx.remove_global::<Active>();
+    // (every view at once, so that none starts anything more)
+    for h in &handles {
+        let _ = h.update(cx, |v, _, _| {
+            v.closing = true;
+            v.peek = None;
+        });
+    }
     cx.spawn(async move |cx| {
         // (the view stays, and keeps the foreground, until the chosen desktop and window are there; on a thread of its own, as
         // bringing forward a window whose program hangs may take as long as the program does)
@@ -150,21 +196,27 @@ pub fn close(how: Exit, cx: &mut App) {
             let limit = cx.background_executor().timer(ARRIVE_LIMIT);
             super::within(rx, limit).await;
         }
-        let gone = cx.update(|cx| {
-            handle
-                .update(cx, |v, window, cx| {
-                    if fluent_menu::is_open_for(v.wid, cx) {
-                        fluent_menu::close(window, cx);
-                    }
-                    let ids = (v.hwnd, v.previous);
-                    v.teardown();
-                    window.remove_window();
-                    ids
+        // (read before the views go: one of them in front means the task view was, and the window before it gets its place back)
+        let fg = rf_win::dock::foreground_root();
+        let gone: Vec<(isize, isize)> = cx.update(|cx| {
+            handles
+                .iter()
+                .filter_map(|h| {
+                    h.update(cx, |v, window, cx| {
+                        if fluent_menu::is_open_for(v.wid, cx) {
+                            fluent_menu::close(window, cx);
+                        }
+                        let ids = (v.hwnd, v.previous);
+                        v.teardown();
+                        window.remove_window();
+                        ids
+                    })
+                    .ok()
                 })
-                .ok()
+                .collect()
         });
-        if let (Some((hwnd, previous)), Exit::Cancel) = (gone, how) {
-            let fg = rf_win::dock::foreground_root();
+        if let (Some(&(hwnd, previous)), Exit::Cancel) = (gone.first(), how) {
+            let fg = if gone.iter().any(|g| g.0 == fg) { hwnd } else { fg };
             if let Some(target) = geo::restore_to(previous, fg, hwnd, geo::exists(previous)) {
                 geo::give_back(target);
             }
@@ -173,11 +225,13 @@ pub fn close(how: Exit, cx: &mut App) {
     .detach();
 }
 
-/// One open window: what the switcher lists of it, its desktop and where it stands.
+/// One open window: what the switcher lists of it, its desktop, where it stands and the screen whose view shows it.
+#[derive(Clone)]
 struct Win {
     item: SwitchItem,
     desk: usize,
     place: Option<(Rect, bool)>,
+    screen: isize,
 }
 
 impl Win {
@@ -191,8 +245,38 @@ impl Win {
     }
 }
 
-/// The open windows, each on its desktop (most recently used first).
-fn gather(desks: &[Desk]) -> Vec<Win> {
+/// The desktops and the windows, read once for all the views.
+#[derive(Clone)]
+struct World {
+    /// Empty with no Explorer: there are no virtual desktops then.
+    desks: Vec<Desk>,
+    wins: Vec<Win>,
+    /// Windows can be moved between desktops.
+    can_move: bool,
+}
+
+impl World {
+    /// `screens`: the views' monitors, the one with the keyboard first.
+    fn read(screens: &[isize]) -> World {
+        let explorer = rf_win::desktop::showdesktop::explorer_running();
+        let desks = if explorer { vdesk::list() } else { Vec::new() };
+        let wins = gather(&desks, screens);
+        World { desks, wins, can_move: explorer && vdesk::direct() }
+    }
+
+    fn current(&self) -> usize {
+        self.desks.iter().position(|d| d.current).unwrap_or(0)
+    }
+}
+
+/// The view a window is shown in: the one of the monitor it is on (a minimized one: the monitor it comes back on), else the first,
+/// which has the keyboard.
+fn screen_of(on: Option<isize>, screens: &[isize]) -> isize {
+    on.filter(|s| screens.contains(s)).or_else(|| screens.first().copied()).unwrap_or(0)
+}
+
+/// The open windows, each on its desktop and screen (most recently used first).
+fn gather(desks: &[Desk], screens: &[isize]) -> Vec<Win> {
     let listing = rf_win::switcher::list(ComRoute::OwnThread, Options { other_desktops: true });
     let elsewhere: Vec<isize> = listing.items.iter().filter(|i| i.other_desktop).map(|i| i.hwnd).collect();
     let ids = vdesk::of_windows(elsewhere);
@@ -203,14 +287,67 @@ fn gather(desks: &[Desk]) -> Vec<Win> {
         .filter_map(|item| {
             let desk = if item.other_desktop { desks.iter().position(|d| Some(&d.id) == ids.get(&item.hwnd))? } else { current };
             let place = vdesk::window_place(item.hwnd);
-            Some(Win { item, desk, place })
+            let screen = screen_of(rf_win::dock::monitors::monitor_of_window(item.hwnd), screens);
+            Some(Win { item, desk, place, screen })
         })
         .collect()
 }
 
-/// The windows of `desk`, as places in `wins`.
-fn on_desk(desks_of: impl Iterator<Item = usize>, desk: usize) -> Vec<usize> {
-    desks_of.enumerate().filter(|&(_, d)| d == desk).map(|(i, _)| i).collect()
+/// The windows of `desk` on `screen`, as places in `wins`; `places` holds each window's desktop and screen.
+fn on_desk(places: impl Iterator<Item = (usize, isize)>, desk: usize, screen: isize) -> Vec<usize> {
+    places.enumerate().filter(|&(_, p)| p == (desk, screen)).map(|(i, _)| i).collect()
+}
+
+/// One open view as the watch sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seen {
+    hwnd: isize,
+    rect: Rect,
+    /// Its menu or an order of its own keeps it open.
+    held: bool,
+}
+
+/// What the watch takes for the task view's one window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AsOne {
+    hwnd: isize,
+    foreground: isize,
+    rect: Rect,
+    held: bool,
+}
+
+/// All the views as one window for the watch (`watch::should_dismiss_for`): the first stands for them all, any of them in front is
+/// the task view in front, a click inside any of them is a click inside, and what holds one holds all. `seen` is never empty.
+fn as_one(seen: &[Seen], foreground: isize, cursor: Option<(i32, i32)>) -> AsOne {
+    let first = seen[0];
+    let ours = foreground != 0 && seen.iter().any(|s| s.hwnd == foreground);
+    let under = cursor.and_then(|(x, y)| seen.iter().find(|s| s.rect.contains(x, y)));
+    AsOne { hwnd: first.hwnd, foreground: if ours { first.hwnd } else { foreground }, rect: under.map_or(first.rect, |s| s.rect), held: seen.iter().any(|s| s.held) }
+}
+
+/// Every view shows the desktop `desk`.
+fn show_desk_everywhere(desk: usize, cx: &mut App) {
+    for h in views(cx) {
+        let _ = h.update(cx, |v, _, cx| v.show(desk, cx));
+    }
+}
+
+/// Reads the desktops and the windows again, once, for every view.
+fn refresh_everywhere(cx: &mut App) {
+    let handles = views(cx);
+    let screens: Vec<isize> = handles.iter().filter_map(|h| h.read_with(cx, |v, _| v.mon.handle).ok()).collect();
+    if screens.is_empty() {
+        return;
+    }
+    let world = World::read(&screens);
+    for h in &handles {
+        let _ = h.update(cx, |v, _, cx| {
+            if !v.closing {
+                v.set_world(world.clone());
+                v.rearrange(cx);
+            }
+        });
+    }
 }
 
 /// A card under the pointer while the button is held.
@@ -228,6 +365,8 @@ pub struct OverviewView {
     hwnd: isize,
     wid: WindowId,
     mon: MonitorInfo,
+    /// It has the watch that closes them all (the first view made).
+    main: bool,
     wins: Vec<Win>,
     /// Empty with no Explorer: there are no virtual desktops then.
     desks: Vec<Desk>,
@@ -257,7 +396,6 @@ pub struct OverviewView {
     wallpapers: HashMap<PathBuf, Arc<RenderImage>>,
     /// While desktops are being changed the foreground moves about: losing it means nothing until then.
     hold_until: Option<Instant>,
-    been_active: bool,
     closing: bool,
     focus: FocusHandle,
     _guard: Option<Task<()>>,
@@ -266,12 +404,13 @@ pub struct OverviewView {
 }
 
 impl OverviewView {
-    fn new(mon: MonitorInfo, previous: isize, dark: bool, blur: bool, keep: Rect, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(mon: MonitorInfo, main: bool, world: World, shown: usize, previous: isize, dark: bool, blur: bool, keep: Rect, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // (the screen clicked takes the keyboard; losing it is the main view's watch's to judge, as another view taking it is no leaving)
         let sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.been_active = true;
-            } else if this.been_active && !this.held(cx) {
-                this.finish(Exit::Leave, cx);
+                window.focus(&this.focus, cx);
+                cx.notify();
             }
         });
         // Alt+F4 cancels; the window is not destroyed by the system
@@ -283,6 +422,7 @@ impl OverviewView {
             hwnd: crate::look::window::hwnd_of(window),
             wid: window.window_handle().window_id(),
             mon,
+            main,
             wins: Vec::new(),
             desks: Vec::new(),
             can_move: false,
@@ -303,15 +443,14 @@ impl OverviewView {
             icons: HashMap::new(),
             wallpapers: HashMap::new(),
             hold_until: None,
-            been_active: false,
             closing: false,
             focus: cx.focus_handle(),
             _guard: None,
             _tasks: Vec::new(),
             _subs: vec![sub],
         };
-        this.read();
-        this.shown = this.current();
+        this.set_world(world);
+        this.shown = shown.min(this.desks.len().saturating_sub(1));
         this.arrange();
         this
     }
@@ -322,9 +461,11 @@ impl OverviewView {
         }
         self.ready = true;
         self.show_pictures();
-        window.focus(&self.focus, cx);
+        if self.main {
+            window.focus(&self.focus, cx);
+            self.start_guard(cx);
+        }
         self.load(cx);
-        self.start_guard(cx);
         cx.notify();
     }
 
@@ -341,22 +482,17 @@ impl OverviewView {
         fluent_menu::is_open_for(self.wid, cx) || self.hold_until.is_some_and(|t| Instant::now() < t)
     }
 
-    fn current(&self) -> usize {
-        self.desks.iter().position(|d| d.current).unwrap_or(0)
-    }
-
-    /// Reads the desktops and the windows again.
-    fn read(&mut self) {
-        let explorer = rf_win::desktop::showdesktop::explorer_running();
-        self.desks = if explorer { vdesk::list() } else { Vec::new() };
-        self.can_move = explorer && vdesk::direct();
-        self.wins = gather(&self.desks);
+    /// Takes the desktops and windows read for all the views.
+    fn set_world(&mut self, world: World) {
+        self.desks = world.desks;
+        self.wins = world.wins;
+        self.can_move = world.can_move;
         self.shown = self.shown.min(self.desks.len().saturating_sub(1));
     }
 
-    /// Lays out the cards of the desktop shown.
+    /// Lays out the cards of the desktop shown: its windows on this screen.
     fn arrange(&mut self) {
-        let mut cards = on_desk(self.wins.iter().map(|w| w.desk), self.shown);
+        let mut cards = on_desk(self.wins.iter().map(|w| (w.desk, w.screen)), self.shown, self.mon.handle);
         let shapes: Vec<(i32, i32)> = cards.iter().map(|&i| self.wins[i].shape()).collect();
         self.layout = plan(&shapes, self.desks.len(), self.mon.work, self.mon.rect, self.mon.scale());
         cards.truncate(self.layout.cards.len());
@@ -374,7 +510,7 @@ impl OverviewView {
         let mut wanted: Vec<(isize, bool, Rect)> = Vec::new();
         for desk in 0..self.desks.len() {
             // (least recently used first: the later picture is drawn on top, as the windows lie)
-            for win in self.wins.iter().rev().filter(|w| w.desk == desk && !w.item.minimized) {
+            for win in self.wins.iter().rev().filter(|w| w.desk == desk && w.screen == self.mon.handle && !w.item.minimized) {
                 if let Some(at) = win.place.and_then(|(r, _)| self.layout.miniature(desk, self.mon.rect, r)) {
                     wanted.push((win.item.hwnd, false, at));
                 }
@@ -448,36 +584,44 @@ impl OverviewView {
         (48.0 * self.mon.scale()).round() as u32
     }
 
-    /// While it is open: a click outside puts it away, and so does a foreground that stays somebody else's.
+    /// While it is open: a click outside every view puts them away, and so does a foreground that stays somebody else's. Only the
+    /// main view runs it, and it looks at all of them.
     fn start_guard(&mut self, cx: &mut Context<Self>) {
         let mut grace_since = Instant::now();
-        let (hwnd, rect, keep) = (self.hwnd, self.layout.window, self.keep);
+        let keep = self.keep;
         self._guard = Some(cx.spawn(async move |this, cx| {
             let mut was_down = geo::any_button_down();
             let mut been_front = false;
             loop {
                 cx.background_executor().timer(WATCH_EVERY).await;
-                let Ok(held) = this.update(cx, |this, cx| this.held(cx)) else { break };
-                if held {
+                if this.update(cx, |_, _| ()).is_err() {
+                    break;
+                }
+                let seen: Vec<Seen> = cx.update(|cx| views(cx).iter().filter_map(|h| h.read_with(cx, |v, cx| Seen { hwnd: v.hwnd, rect: v.layout.window, held: v.held(cx) }).ok()).collect());
+                if seen.is_empty() {
+                    break;
+                }
+                let cursor = geo::cursor();
+                let one = as_one(&seen, rf_win::dock::foreground_root(), cursor);
+                if one.held {
                     been_front = false;
                     grace_since = Instant::now();
                 }
-                let foreground = rf_win::dock::foreground_root();
-                been_front |= !held && foreground == hwnd;
+                been_front |= !one.held && one.foreground == one.hwnd;
                 let down = geo::any_button_down();
                 let look = watch::Look {
-                    hwnd,
-                    foreground,
+                    hwnd: one.hwnd,
+                    foreground: one.foreground,
                     been_front,
                     since_open_ms: grace_since.elapsed().as_millis() as u64,
                     was_down,
                     down,
-                    cursor: geo::cursor(),
-                    rect,
+                    cursor,
+                    rect: one.rect,
                     keep,
                 };
                 was_down = down;
-                if watch::should_dismiss_for(&look, false, held) {
+                if watch::should_dismiss_for(&look, false, one.held) {
                     let _ = this.update(cx, |this, cx| this.finish(Exit::Leave, cx));
                     break;
                 }
@@ -520,13 +664,22 @@ impl OverviewView {
         self.finish(Exit::Desktop { id: d.id, top }, cx);
     }
 
+    /// Shows the desktop `desk`, on every screen.
     fn show_desk(&mut self, desk: usize, cx: &mut Context<Self>) {
         self.peek = None;
         if desk < self.desks.len() && desk != self.shown {
-            self.shown = desk;
-            self.selected = 0;
-            self.rearrange(cx);
+            cx.defer(move |cx| show_desk_everywhere(desk, cx));
         }
+    }
+
+    /// This view's part of [`Self::show_desk`].
+    fn show(&mut self, desk: usize, cx: &mut Context<Self>) {
+        if self.closing || desk >= self.desks.len() || desk == self.shown {
+            return;
+        }
+        self.shown = desk;
+        self.selected = 0;
+        self.rearrange(cx);
     }
 
     /// Gives the shell an order on a worker thread and reads everything again once it has been carried out.
@@ -541,15 +694,16 @@ impl OverviewView {
             cx.background_executor().spawn(async move { job() }).await;
             // (Windows writes the desktops down, and a closed window goes, a moment after the answer)
             cx.background_executor().timer(Duration::from_millis(300)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.closing {
-                    return;
+            let still = this.update(cx, |this, _| {
+                if !this.closing {
+                    this.hold_until = Some(Instant::now() + Duration::from_millis(400));
+                    rf_win::window::bring_to_front_quietly(this.hwnd);
                 }
-                this.hold_until = Some(Instant::now() + Duration::from_millis(400));
-                rf_win::window::bring_to_front_quietly(this.hwnd);
-                this.read();
-                this.rearrange(cx);
+                !this.closing
             });
+            if still.unwrap_or(false) {
+                cx.update(refresh_everywhere);
+            }
         });
         self._tasks.push(task);
     }
@@ -760,7 +914,7 @@ fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
 }
 
 impl Render for OverviewView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
         let scale = self.layout.scale;
         let lg = move |v: i32| px(v as f32 / scale);
@@ -773,6 +927,8 @@ impl Render for OverviewView {
         // (a ring is a layer of its own: a border would move the children, and DWM's pictures stay at the layout's places)
         let ring = |color: Hsla, radius: f32| div().absolute().top_0().left_0().size_full().rounded(px(radius)).border_2().border_color(color);
         let dragging = self.drag.as_ref().filter(|d| d.moving).map(|d| (d.card, self.layout.tile_at(d.at.0, d.at.1)));
+        // (on more than one screen the keyboard is in one view: only that one shows its selection)
+        let keyboard = self.focus.is_focused(window);
 
         let mut root = div()
             .id("task-view")
@@ -805,7 +961,7 @@ impl Render for OverviewView {
             let win = &self.wins[i];
             let rect = self.layout.cards[card];
             let within = |r: Rect| Rect::new(r.left - rect.left, r.top - rect.top, r.right - rect.left, r.bottom - rect.top);
-            let selected = card == self.selected;
+            let selected = keyboard && card == self.selected;
             let icon = self.icons.get(&win.item.icon_key(self.icon_side())).cloned();
             let live = self.live.get(card).copied().unwrap_or(false);
             let title: SharedString = if win.item.title.trim().is_empty() { t!("(adsız)").into() } else { win.item.title.clone().into() };
@@ -943,13 +1099,57 @@ impl Render for OverviewView {
 
 #[cfg(test)]
 mod tests {
-    use super::on_desk;
+    use super::{MonitorInfo, Rect, Seen, as_one, on_desk, screen_of, screens_from, watch};
 
     #[test]
     fn each_desktop_gets_its_own_windows_in_their_order() {
-        let desks = [1, 0, 1, 2];
-        assert_eq!(on_desk(desks.into_iter(), 1), vec![0, 2]);
-        assert_eq!(on_desk(desks.into_iter(), 0), vec![1]);
-        assert!(on_desk(desks.into_iter(), 3).is_empty());
+        let desks = [1, 0, 1, 2].map(|d| (d, 7));
+        assert_eq!(on_desk(desks.into_iter(), 1, 7), vec![0, 2]);
+        assert_eq!(on_desk(desks.into_iter(), 0, 7), vec![1]);
+        assert!(on_desk(desks.into_iter(), 3, 7).is_empty());
+    }
+
+    #[test]
+    fn each_screen_shows_only_the_windows_on_it() {
+        let places = [(0, 1), (0, 2), (1, 2), (0, 1)];
+        assert_eq!(on_desk(places.into_iter(), 0, 1), vec![0, 3]);
+        assert_eq!(on_desk(places.into_iter(), 0, 2), vec![1]);
+        // a window on no screen that has a view goes to the first view, which has the keyboard
+        assert_eq!(screen_of(Some(2), &[1, 2]), 2);
+        assert_eq!(screen_of(Some(9), &[1, 2]), 1);
+        assert_eq!(screen_of(None, &[1, 2]), 1);
+        assert_eq!(screen_of(None, &[]), 0);
+    }
+
+    #[test]
+    fn the_screen_under_the_pointer_comes_first_and_none_twice() {
+        let mon = |handle, left| MonitorInfo { handle, rect: Rect::from_xywh(left, 0, 1920, 1080), work: Rect::from_xywh(left, 0, 1920, 1040), dpi: 96 };
+        let order = |main, all: Vec<MonitorInfo>| screens_from(main, all).iter().map(|m| m.handle).collect::<Vec<_>>();
+        assert_eq!(order(mon(2, 1920), vec![mon(1, 0), mon(2, 1920)]), [2, 1]);
+        assert_eq!(order(mon(1, 0), vec![mon(1, 0), mon(2, 1920)]), [1, 2]);
+        assert_eq!(order(mon(3, 0), Vec::new()), [3], "a list that cannot be read still has the screen under the pointer");
+    }
+
+    #[test]
+    fn the_views_are_one_window_for_the_watch() {
+        let seen = [
+            Seen { hwnd: 10, rect: Rect::new(0, 0, 1920, 1040), held: false },
+            Seen { hwnd: 20, rect: Rect::new(1920, 442, 3840, 1462), held: false },
+        ];
+        // the other view in front is the task view in front; a click on it is inside
+        let one = as_one(&seen, 20, Some((2500, 800)));
+        assert_eq!((one.hwnd, one.foreground, one.rect, one.held), (10, 10, seen[1].rect, false));
+        let look = watch::Look { hwnd: one.hwnd, foreground: one.foreground, been_front: true, since_open_ms: 5_000, was_down: false, down: true, cursor: Some((2500, 800)), rect: one.rect, keep: Rect::default() };
+        assert!(!watch::should_dismiss_for(&look, false, one.held));
+        // somebody else's window, or a click outside both, closes it
+        let other = as_one(&seen, 99, Some((100, 1060)));
+        assert_eq!(other.foreground, 99);
+        let look = watch::Look { foreground: other.foreground, rect: other.rect, cursor: Some((100, 1060)), ..look };
+        assert!(watch::should_dismiss_for(&look, false, other.held));
+        // a menu on the other screen holds both
+        let held = [seen[0], Seen { held: true, ..seen[1] }];
+        assert!(as_one(&held, 99, None).held);
+        // (no window in front for a moment is nobody else's)
+        assert_eq!(as_one(&seen, 0, None).foreground, 0);
     }
 }

@@ -477,8 +477,6 @@ pub struct OverviewView {
     thumbs: Option<ThumbSet<Dwm>>,
     /// The small pictures on the desktops' tiles, as they were given to `thumbs` (first in it, before the cards').
     minis: Vec<Rect>,
-    /// Where the client area starts in the window (its invisible frame): DWM places the pictures from the window's corner.
-    origin: (i32, i32),
     /// Each card's window, for the next arrangement to find where it was.
     card_hwnds: Vec<isize>,
     /// Windows dropped on another desktop: no card here while that is being done (the next reading puts them where they are).
@@ -540,7 +538,6 @@ impl OverviewView {
             layout: plan(&[], 0, mon.work, mon.rect, mon.scale()),
             thumbs: None,
             minis: Vec::new(),
-            origin: (0, 0),
             card_hwnds: Vec::new(),
             gone: Vec::new(),
             motion: None,
@@ -575,8 +572,6 @@ impl OverviewView {
             return;
         }
         self.ready = true;
-        // (the window is where it goes now: its frame can be measured)
-        self.origin = geo::client_origin_in_window(self.hwnd);
         self.show_pictures();
         let opening = self.opening();
         self.play(opening, cx);
@@ -645,7 +640,9 @@ impl OverviewView {
         let small = wanted.len();
         self.minis = wanted.iter().map(|w| w.2).collect();
         wanted.extend(self.cards.iter().enumerate().map(|(card, &i)| (self.wins[i].item.hwnd, self.wins[i].still(), self.layout.picture(card))));
-        let mut set = ThumbSet::new(Dwm, self.hwnd).with_origin(self.origin);
+        // (no origin, unlike the dock's hover previews: DWM places this window's pictures from its client area; moved by the window's
+        // invisible frame they stood 8 px right of their boxes, out of the desktops' tiles, seen on the user's screens in 1.3.5.5)
+        let mut set = ThumbSet::new(Dwm, self.hwnd);
         self.live = set.show(&wanted).into_iter().skip(small).map(|p| matches!(p, Picture::Live(_))).collect();
         self.thumbs = Some(set);
     }
@@ -1108,7 +1105,7 @@ impl OverviewView {
                 drag.moving = true;
                 if let Some(win) = self.cards.get(drag.card).map(|&i| &self.wins[i]) {
                     // (registered after the others, so it is drawn over them)
-                    let mut ghost = ThumbSet::new(Dwm, self.hwnd).with_origin(self.origin);
+                    let mut ghost = ThumbSet::new(Dwm, self.hwnd);
                     ghost.show(&[(win.item.hwnd, win.still(), ghost_box)]);
                     drag.ghost = Some(ghost);
                 }
@@ -1162,7 +1159,7 @@ impl OverviewView {
             self.rearrange(cx);
             if crate::settings::animations() {
                 // (registered after the cards' pictures, so it is drawn over them)
-                let mut fly = ThumbSet::new(Dwm, self.hwnd).with_origin(self.origin);
+                let mut fly = ThumbSet::new(Dwm, self.hwnd);
                 fly.show(&[(hwnd, still, from)]);
                 self.ghost_fly = Some(fly);
                 let m = self.motion.take().unwrap_or_else(|| Motion::new(SLIDE_MS, Vec::new()));

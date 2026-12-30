@@ -26,6 +26,11 @@ pub trait ThumbApi {
     fn source_size(&mut self, thumb: isize) -> Option<(i32, i32)>;
     /// Draws the thumbnail into `rect` (the destination window's client coordinates).
     fn place(&mut self, thumb: isize, rect: Rect) -> anyhow::Result<()>;
+    /// [`ThumbApi::place`] drawn `opacity` (0 to 255) opaque, for a picture on its way somewhere.
+    fn place_with(&mut self, thumb: isize, rect: Rect, opacity: u8) -> anyhow::Result<()> {
+        let _ = opacity;
+        self.place(thumb, rect)
+    }
     fn unregister(&mut self, thumb: isize);
     /// The source window's outer size, device px, read without DWM (the fallback when a size cannot be had from a registration).
     fn window_size(&mut self, _source: isize) -> Option<(i32, i32)> {
@@ -75,6 +80,8 @@ pub struct ThumbSet<A: ThumbApi> {
     /// Added to every destination rectangle before DWM gets it (see [`ThumbSet::with_origin`]).
     origin: (i32, i32),
     registered: Vec<isize>,
+    /// For each card of the last [`ThumbSet::show`], its live picture and the size of its source (none: the card shows an icon).
+    slots: Vec<Option<(isize, (i32, i32))>>,
 }
 
 /// The smallest source, a side, that counts as a picture of a minimized window (its stub on a desktop without a taskbar is about
@@ -83,7 +90,7 @@ pub const MIN_SOURCE: i32 = 64;
 
 impl<A: ThumbApi> ThumbSet<A> {
     pub fn new(api: A, dest: isize) -> ThumbSet<A> {
-        ThumbSet { api, dest, origin: (0, 0), registered: Vec::new() }
+        ThumbSet { api, dest, origin: (0, 0), registered: Vec::new(), slots: Vec::new() }
     }
 
     /// A set whose destination rectangles are moved by `origin` (device px) on their way to DWM, for a destination window whose client
@@ -101,38 +108,48 @@ impl<A: ThumbApi> ThumbSet<A> {
     /// order. A minimized window shows the last picture DWM has of it, or its icon when DWM has none. A failure on one card is
     /// that card's icon, not an error.
     pub fn show(&mut self, cards: &[(isize, bool, Rect)]) -> Vec<Picture> {
-        cards
-            .iter()
-            .map(|&(source, minimized, boxr)| {
-                if source == 0 {
-                    return Picture::Icon;
-                }
-                let thumb = match self.api.register(self.dest, source) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        log::debug!("switcher: no picture of {source:#x}: {e:#}");
-                        return Picture::Icon;
-                    }
-                };
-                let size = self.api.source_size(thumb).unwrap_or((0, 0));
-                if minimized && (size.0 < MIN_SOURCE || size.1 < MIN_SOURCE) {
-                    // (nothing worth showing: the registration is given back now, not kept invisible until the cards go)
-                    self.api.unregister(thumb);
-                    return Picture::Icon;
-                }
-                self.registered.push(thumb);
-                let at = fit_picture(size, boxr);
-                let sent = Rect::new(at.left + self.origin.0, at.top + self.origin.1, at.right + self.origin.0, at.bottom + self.origin.1);
-                match self.api.place(thumb, sent) {
-                    Ok(()) => Picture::Live(at),
-                    Err(e) => {
-                        log::debug!("switcher: cannot place the picture of {source:#x}: {e:#}");
-                        // (it stays registered, invisible, until clear: DWM draws nothing for a thumbnail that was never made visible)
-                        Picture::Icon
-                    }
-                }
-            })
-            .collect()
+        self.slots.clear();
+        let mut pictures = Vec::with_capacity(cards.len());
+        for &(source, minimized, boxr) in cards {
+            let (picture, slot) = self.show_one(source, minimized, boxr);
+            pictures.push(picture);
+            self.slots.push(slot);
+        }
+        pictures
+    }
+
+    fn show_one(&mut self, source: isize, minimized: bool, boxr: Rect) -> (Picture, Option<(isize, (i32, i32))>) {
+        if source == 0 {
+            return (Picture::Icon, None);
+        }
+        let thumb = match self.api.register(self.dest, source) {
+            Ok(t) => t,
+            Err(e) => {
+                log::debug!("switcher: no picture of {source:#x}: {e:#}");
+                return (Picture::Icon, None);
+            }
+        };
+        let size = self.api.source_size(thumb).unwrap_or((0, 0));
+        if minimized && (size.0 < MIN_SOURCE || size.1 < MIN_SOURCE) {
+            // (nothing worth showing: the registration is given back now, not kept invisible until the cards go)
+            self.api.unregister(thumb);
+            return (Picture::Icon, None);
+        }
+        self.registered.push(thumb);
+        let at = fit_picture(size, boxr);
+        match self.api.place(thumb, self.shifted(at)) {
+            Ok(()) => (Picture::Live(at), Some((thumb, size))),
+            Err(e) => {
+                log::debug!("switcher: cannot place the picture of {source:#x}: {e:#}");
+                // (it stays registered, invisible, until clear: DWM draws nothing for a thumbnail that was never made visible)
+                (Picture::Icon, None)
+            }
+        }
+    }
+
+    /// A rectangle of the client area as DWM is to be given it.
+    fn shifted(&self, r: Rect) -> Rect {
+        Rect::new(r.left + self.origin.0, r.top + self.origin.1, r.right + self.origin.0, r.bottom + self.origin.1)
     }
 
     /// Moves the only picture of a set to another box (the card being dragged in the task view).
@@ -140,8 +157,15 @@ impl<A: ThumbApi> ThumbSet<A> {
         let [thumb] = self.registered[..] else { return false };
         let size = self.api.source_size(thumb).unwrap_or((0, 0));
         let at = fit_picture(size, boxr);
-        let sent = Rect::new(at.left + self.origin.0, at.top + self.origin.1, at.right + self.origin.0, at.bottom + self.origin.1);
-        self.api.place(thumb, sent).is_ok()
+        self.api.place(thumb, self.shifted(at)).is_ok()
+    }
+
+    /// Draws card `i`'s picture (`i` as in the last [`ThumbSet::show`]) fitted into `boxr`, `opacity` (0 to 255) opaque: a frame
+    /// of a picture on its way. False for a card without a live picture.
+    pub fn place_card(&mut self, i: usize, boxr: Rect, opacity: u8) -> bool {
+        let Some(Some((thumb, size))) = self.slots.get(i).copied() else { return false };
+        let at = fit_picture(size, boxr);
+        self.api.place_with(thumb, self.shifted(at), opacity).is_ok()
     }
 
     /// How many pictures are registered now.
@@ -151,6 +175,7 @@ impl<A: ThumbApi> ThumbSet<A> {
 
     /// Unregisters every picture. The switcher calls it when it closes; dropping the set does the same.
     pub fn clear(&mut self) {
+        self.slots.clear();
         for t in self.registered.drain(..) {
             self.api.unregister(t);
         }
@@ -179,13 +204,17 @@ impl ThumbApi for Dwm {
     }
 
     fn place(&mut self, thumb: isize, r: Rect) -> anyhow::Result<()> {
+        self.place_with(thumb, r, 255)
+    }
+
+    fn place_with(&mut self, thumb: isize, r: Rect, opacity: u8) -> anyhow::Result<()> {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Dwm::{DWM_THUMBNAIL_PROPERTIES, DwmUpdateThumbnailProperties};
         // RECTDESTINATION 0x1 | OPACITY 0x4 | VISIBLE 0x8 (the whole window, not only its client area: SOURCECLIENTAREAONLY stays off)
         let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: 0x1 | 0x4 | 0x8,
             rcDestination: RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-            opacity: 255,
+            opacity,
             fVisible: true.into(),
             ..Default::default()
         };
@@ -355,6 +384,25 @@ mod tests {
             vec!["register 0xd 0x10", "size 1", "place 1 204x115", "register 0xd 0x20", "size 2", "place 2 204x115"]
         );
         assert_eq!(set.count(), 2);
+    }
+
+    #[test]
+    fn a_card_on_its_way_moves_its_own_picture_and_an_icon_card_has_none() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut api = Fake::new(&log);
+        api.refuse = vec![0x20];
+        let placed = api.placed.clone();
+        let mut set = ThumbSet::new(api, 1).with_origin((8, 0));
+        set.show(&[(0x10, false, BOX), (0x20, false, BOX), (0x30, false, BOX)]);
+        let to = Rect::new(500, 300, 704, 424);
+        assert!(set.place_card(2, to, 128));
+        assert_eq!(log.borrow().calls.last().map(String::as_str), Some("place 2 204x115"), "the third card's picture: thumbnail 2");
+        let sent = *placed.borrow().last().unwrap();
+        assert_eq!(sent.left, fit_picture((1920, 1080), to).left + 8, "fitted and moved by the origin");
+        assert!(!set.place_card(1, to, 255), "DWM refused the second: it is an icon");
+        assert!(!set.place_card(9, to, 255));
+        set.clear();
+        assert!(!set.place_card(0, to, 255), "nothing after the set is cleared");
     }
 
     #[test]

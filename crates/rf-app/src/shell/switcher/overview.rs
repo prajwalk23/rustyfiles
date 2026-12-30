@@ -9,6 +9,12 @@
 //! as the user asked for: one view on the screen under the pointer showed every screen's windows, and the desktops' small screens
 //! only that one screen's. The view under the pointer has the keyboard, and a click on another takes it there; pointing at a desktop
 //! on any of them shows that desktop on all of them; whatever closes one closes all.
+//!
+//! MOTION, as in Windows' own (and only with Settings' animations on): at the opening each window's picture comes from where the
+//! window is to its card while the cards and the desktops' row fade in, and at the closing it goes back; cards slide to their new
+//! places when the list changes; a picture dragged towards the desktops shrinks, and dropped on one it goes into that desktop's tile.
+//! DWM draws the pictures, so every frame of a motion places them again (`ThumbSet::place_card`); what is ours is drawn at the same
+//! places by GPUI.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,7 +30,7 @@ use rf_win::dock::panel as geo;
 use rf_win::dock::system::MonitorInfo;
 use rf_win::switcher::activate::{self, Win32Ops};
 use rf_win::switcher::chord::Dir;
-use rf_win::switcher::overview::{Overview, neighbour, plan};
+use rf_win::switcher::overview::{Overview, ease_out, ghost_share, mix, mix_rect, neighbour, plan, scaled};
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::switcher::{ComRoute, Options, SwitchItem, watch};
 use rf_win::vdesk::{self, Desk};
@@ -46,6 +52,17 @@ const DRAG_AFTER: f32 = 8.0;
 const GHOST_W: f32 = 200.0;
 /// The side of a desktop's background picture as it is asked for.
 const WALLPAPER_PX: u32 = 384;
+/// How long the opening, the closing, and the cards' sliding (a drop on a desktop included) take, ms.
+const OPEN_MS: u64 = 240;
+const CLOSE_MS: u64 = 180;
+const SLIDE_MS: u64 = 220;
+/// How often a motion places the pictures again.
+const FRAME: Duration = Duration::from_millis(8);
+/// How far the desktops' row rises as it comes in (logical px).
+const RISE: f32 = 24.0;
+/// How far above the desktops' row a dragged picture starts to shrink (logical px), and how much of its size it keeps over the row.
+const SHRINK_REACH: f32 = 220.0;
+const GHOST_SMALL: f32 = 0.5;
 
 /// The open views, the one with the keyboard first.
 struct Active(Vec<WindowHandle<OverviewView>>);
@@ -167,11 +184,17 @@ pub fn step(cx: &mut App) {
 pub fn close(how: Exit, cx: &mut App) {
     let Some(handles) = cx.try_global::<Active>().map(|a| a.0.clone()) else { return };
     cx.remove_global::<Active>();
-    // (every view at once, so that none starts anything more)
+    // (every view at once, so that none starts anything more; something else that took over is not waited for)
+    let animate = crate::settings::animations() && !matches!(how, Exit::Leave);
     for h in &handles {
-        let _ = h.update(cx, |v, _, _| {
+        let _ = h.update(cx, |v, _, cx| {
             v.closing = true;
             v.peek = None;
+            v.drag = None;
+            if animate {
+                let m = v.closing_motion(how);
+                v.play(m, cx);
+            }
         });
     }
     cx.spawn(async move |cx| {
@@ -182,7 +205,7 @@ pub fn close(how: Exit, cx: &mut App) {
             Exit::Desktop { id, top } => (Some(id), top),
             Exit::Cancel | Exit::Leave => (None, None),
         };
-        if desk.is_some() || front.is_some() {
+        let arriving = (desk.is_some() || front.is_some()).then(|| {
             let (tx, rx) = futures::channel::oneshot::channel();
             std::thread::spawn(move || {
                 if let Some(id) = desk {
@@ -193,6 +216,13 @@ pub fn close(how: Exit, cx: &mut App) {
                 }
                 let _ = tx.send(());
             });
+            rx
+        });
+        // (the chosen window comes forward under the views while their pictures go back to it)
+        if animate {
+            cx.background_executor().timer(Duration::from_millis(CLOSE_MS)).await;
+        }
+        if let Some(rx) = arriving {
             let limit = cx.background_executor().timer(ARRIVE_LIMIT);
             super::within(rx, limit).await;
         }
@@ -361,6 +391,72 @@ struct Drag {
     ghost: Option<ThumbSet<Dwm>>,
 }
 
+/// One card's way through a motion: its frame (the card and its title), its live picture's box when that has a way of its own
+/// (from and to where the window stands on the screen), and how opaque each is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Way {
+    frame: (Rect, Rect),
+    pic: Option<(Rect, Rect)>,
+    alpha: (f32, f32),
+    pic_alpha: (f32, f32),
+}
+
+impl Way {
+    fn rests(&self) -> bool {
+        self.frame.0 == self.frame.1 && self.pic.is_none_or(|(a, b)| a == b) && self.alpha.0 == self.alpha.1 && self.pic_alpha.0 == self.pic_alpha.1
+    }
+}
+
+/// What moves, since when and for how long. Where it ends is the layout.
+struct Motion {
+    start: Instant,
+    ms: f32,
+    /// By card, in the order of `cards`.
+    ways: Vec<Way>,
+    /// The desktops' row and the small pictures on it: how opaque, and how far below its place (device px).
+    strip: (f32, f32),
+    strip_dy: (i32, i32),
+    /// The background.
+    back: (f32, f32),
+    /// The picture of a window dropped on a desktop, on its way into that desktop's tile.
+    ghost: Option<(Rect, Rect)>,
+}
+
+impl Motion {
+    fn new(ms: u64, ways: Vec<Way>) -> Motion {
+        Motion { start: Instant::now(), ms: ms as f32, ways, strip: (1.0, 1.0), strip_dy: (0, 0), back: (1.0, 1.0), ghost: None }
+    }
+
+    fn over(&self) -> bool {
+        self.start.elapsed().as_secs_f32() * 1000.0 >= self.ms
+    }
+
+    /// How far along it is now, eased: 0 at the start, 1 at the end.
+    fn t(&self) -> f32 {
+        if self.over() { 1.0 } else { ease_out(self.start.elapsed().as_secs_f32() * 1000.0 / self.ms) }
+    }
+}
+
+fn moved(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
+}
+
+/// 0 to 1 as DWM takes an opacity.
+fn opacity(a: f32) -> u8 {
+    (a.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// How each card goes from the layout before to the layout now: one that was there slides from where it was, a new one grows in
+/// where it now stands. `before` and `now`: each card's window and frame.
+fn slide_ways(before: &[(isize, Rect)], now: &[(isize, Rect)]) -> Vec<Way> {
+    now.iter()
+        .map(|&(hwnd, rest)| match before.iter().find(|(b, _)| *b == hwnd) {
+            Some(&(_, was)) => Way { frame: (was, rest), pic: None, alpha: (1.0, 1.0), pic_alpha: (1.0, 1.0) },
+            None => Way { frame: (scaled(rest, 0.92), rest), pic: None, alpha: (0.0, 1.0), pic_alpha: (0.0, 1.0) },
+        })
+        .collect()
+}
+
 pub struct OverviewView {
     hwnd: isize,
     wid: WindowId,
@@ -379,6 +475,18 @@ pub struct OverviewView {
     selected: usize,
     layout: Overview,
     thumbs: Option<ThumbSet<Dwm>>,
+    /// The small pictures on the desktops' tiles, as they were given to `thumbs` (first in it, before the cards').
+    minis: Vec<Rect>,
+    /// Where the client area starts in the window (its invisible frame): DWM places the pictures from the window's corner.
+    origin: (i32, i32),
+    /// Each card's window, for the next arrangement to find where it was.
+    card_hwnds: Vec<isize>,
+    /// Windows dropped on another desktop: no card here while that is being done (the next reading puts them where they are).
+    gone: Vec<isize>,
+    motion: Option<Motion>,
+    /// The picture of a window dropped on a desktop, while it goes into the tile.
+    ghost_fly: Option<ThumbSet<Dwm>>,
+    _motion: Option<Task<()>>,
     /// Whether each card has a live picture.
     live: Vec<bool>,
     /// The window is on the screen: pictures can be registered.
@@ -431,6 +539,13 @@ impl OverviewView {
             selected: 0,
             layout: plan(&[], 0, mon.work, mon.rect, mon.scale()),
             thumbs: None,
+            minis: Vec::new(),
+            origin: (0, 0),
+            card_hwnds: Vec::new(),
+            gone: Vec::new(),
+            motion: None,
+            ghost_fly: None,
+            _motion: None,
             live: Vec::new(),
             ready: false,
             drag: None,
@@ -460,7 +575,11 @@ impl OverviewView {
             return;
         }
         self.ready = true;
+        // (the window is where it goes now: its frame can be measured)
+        self.origin = geo::client_origin_in_window(self.hwnd);
         self.show_pictures();
+        let opening = self.opening();
+        self.play(opening, cx);
         if self.main {
             window.focus(&self.focus, cx);
             self.start_guard(cx);
@@ -472,6 +591,9 @@ impl OverviewView {
     fn teardown(&mut self) {
         self.drag = None;
         self.peek = None;
+        self._motion = None;
+        self.motion = None;
+        self.ghost_fly = None;
         self.thumbs = None;
         self._guard = None;
         self._tasks.clear();
@@ -488,14 +610,18 @@ impl OverviewView {
         self.wins = world.wins;
         self.can_move = world.can_move;
         self.shown = self.shown.min(self.desks.len().saturating_sub(1));
+        // (a fresh reading says where they are now)
+        self.gone.clear();
     }
 
     /// Lays out the cards of the desktop shown: its windows on this screen.
     fn arrange(&mut self) {
         let mut cards = on_desk(self.wins.iter().map(|w| (w.desk, w.screen)), self.shown, self.mon.handle);
+        cards.retain(|&i| !self.gone.contains(&self.wins[i].item.hwnd));
         let shapes: Vec<(i32, i32)> = cards.iter().map(|&i| self.wins[i].shape()).collect();
         self.layout = plan(&shapes, self.desks.len(), self.mon.work, self.mon.rect, self.mon.scale());
         cards.truncate(self.layout.cards.len());
+        self.card_hwnds = cards.iter().map(|&i| self.wins[i].item.hwnd).collect();
         self.cards = cards;
         self.selected = self.selected.min(self.cards.len().saturating_sub(1));
         self.live = vec![false; self.cards.len()];
@@ -517,18 +643,142 @@ impl OverviewView {
             }
         }
         let small = wanted.len();
+        self.minis = wanted.iter().map(|w| w.2).collect();
         wanted.extend(self.cards.iter().enumerate().map(|(card, &i)| (self.wins[i].item.hwnd, self.wins[i].still(), self.layout.picture(card))));
-        let mut set = ThumbSet::new(Dwm, self.hwnd);
+        let mut set = ThumbSet::new(Dwm, self.hwnd).with_origin(self.origin);
         self.live = set.show(&wanted).into_iter().skip(small).map(|p| matches!(p, Picture::Live(_))).collect();
         self.thumbs = Some(set);
     }
 
+    /// Lays the cards out again; they slide there from where they were.
     fn rearrange(&mut self, cx: &mut Context<Self>) {
         self.drag = None;
+        let before: Vec<(isize, Rect)> = self.card_hwnds.iter().copied().zip(self.layout.cards.iter().copied()).collect();
         self.arrange();
         self.show_pictures();
         self.load(cx);
+        let now: Vec<(isize, Rect)> = self.card_hwnds.iter().copied().zip(self.layout.cards.iter().copied()).collect();
+        let ways = slide_ways(&before, &now);
+        if ways.iter().any(|w| !w.rests()) {
+            self.play(Motion::new(SLIDE_MS, ways), cx);
+        } else {
+            self.motion = None;
+            self._motion = None;
+        }
         cx.notify();
+    }
+
+    // ---------------------------------------------------------------- motion
+
+    /// Where window `w` (a place in `wins`) stands, in this view's client px; none for a minimized one.
+    fn on_screen(&self, w: usize) -> Option<Rect> {
+        let (r, minimized) = self.wins[w].place?;
+        (!minimized).then(|| moved(r, -self.mon.work.left, -self.mon.work.top))
+    }
+
+    fn rise(&self) -> i32 {
+        (RISE * self.layout.scale).round() as i32
+    }
+
+    /// The opening: each window's picture comes from where the window stands to its card; the cards and the desktops' row fade in,
+    /// the row rising a little.
+    fn opening(&self) -> Motion {
+        let ways = (0..self.cards.len())
+            .map(|i| {
+                let rest = self.layout.cards[i];
+                let from = self.on_screen(self.cards[i]);
+                Way { frame: (rest, rest), pic: from.map(|f| (f, self.layout.picture(i))), alpha: (0.0, 1.0), pic_alpha: (if from.is_some() { 1.0 } else { 0.0 }, 1.0) }
+            })
+            .collect();
+        Motion { strip: (0.0, 1.0), strip_dy: (self.rise(), 0), back: (0.0, 1.0), ..Motion::new(OPEN_MS, ways) }
+    }
+
+    /// The closing: the pictures go back to where their windows stand (the chosen one too), everything else fades. A desktop that is
+    /// not the one in front only fades: its windows are not on the screen.
+    fn closing_motion(&self, how: Exit) -> Motion {
+        let home = self.desks.get(self.shown).is_none_or(|d| d.current) && !matches!(how, Exit::Desktop { .. });
+        let ways = (0..self.cards.len())
+            .map(|i| {
+                let rest = self.layout.cards[i];
+                let to = if home { self.on_screen(self.cards[i]) } else { None };
+                Way { frame: (rest, rest), pic: to.map(|t| (self.layout.picture(i), t)), alpha: (1.0, 0.0), pic_alpha: (1.0, if to.is_some() { 1.0 } else { 0.0 }) }
+            })
+            .collect();
+        Motion { strip: (1.0, 0.0), strip_dy: (0, self.rise()), back: (1.0, 0.0), ..Motion::new(CLOSE_MS, ways) }
+    }
+
+    /// Plays `m`. With animations off nothing moves: everything is at its place already.
+    fn play(&mut self, m: Motion, cx: &mut Context<Self>) {
+        if !crate::settings::animations() {
+            self.motion = None;
+            self._motion = None;
+            self.ghost_fly = None;
+            return;
+        }
+        self.motion = Some(m);
+        self.frame();
+        self._motion = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FRAME).await;
+                let more = this.update(cx, |this, cx| {
+                    let more = this.frame();
+                    cx.notify();
+                    more
+                });
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Puts the live pictures where the motion has them now. False once it is over: they are at their places then.
+    fn frame(&mut self) -> bool {
+        let Some(m) = self.motion.as_ref() else { return false };
+        let (over, t) = (m.over(), m.t());
+        let (a, dy) = (mix(m.strip.0, m.strip.1, t), mix(m.strip_dy.0 as f32, m.strip_dy.1 as f32, t).round() as i32);
+        if let Some(set) = self.thumbs.as_mut() {
+            for (j, r) in self.minis.iter().enumerate() {
+                set.place_card(j, moved(*r, 0, dy), opacity(a));
+            }
+            for (i, w) in m.ways.iter().enumerate() {
+                let frame = mix_rect(w.frame.0, w.frame.1, t);
+                let pic = w.pic.map_or_else(|| self.layout.picture_in(frame), |(p, q)| mix_rect(p, q, t));
+                set.place_card(self.minis.len() + i, pic, opacity(mix(w.pic_alpha.0, w.pic_alpha.1, t)));
+            }
+        }
+        if let (Some((p, q)), Some(set)) = (m.ghost, self.ghost_fly.as_mut()) {
+            // (it fades over the last third of its way, as it settles into the tile)
+            set.place_card(0, mix_rect(p, q, t), opacity((1.0 - t) * 3.0));
+        }
+        if over {
+            self.motion = None;
+            self.ghost_fly = None;
+        }
+        !over
+    }
+
+    /// How far along the motion is (none: nothing moves).
+    fn now_t(&self) -> Option<f32> {
+        self.motion.as_ref().map(Motion::t)
+    }
+
+    /// Card `i` as it is drawn now: its frame and how opaque it is.
+    fn card_at(&self, i: usize, t: Option<f32>) -> (Rect, f32) {
+        let rest = self.layout.cards[i];
+        match (self.motion.as_ref().and_then(|m| m.ways.get(i)), t) {
+            (Some(w), Some(t)) => (mix_rect(w.frame.0, w.frame.1, t), mix(w.alpha.0, w.alpha.1, t)),
+            _ => (rest, 1.0),
+        }
+    }
+
+    /// The desktops' row now: how opaque, how far below its place; and the background's opacity.
+    fn strip_and_back(&self, t: Option<f32>) -> (f32, i32, f32) {
+        match (self.motion.as_ref(), t) {
+            (Some(m), Some(t)) => (mix(m.strip.0, m.strip.1, t), mix(m.strip_dy.0 as f32, m.strip_dy.1 as f32, t).round() as i32, mix(m.back.0, m.back.1, t)),
+            _ => (1.0, 0, 1.0),
+        }
     }
 
     /// The icons of the apps and the desktops' backgrounds that are not known yet, on worker threads.
@@ -833,7 +1083,8 @@ impl OverviewView {
     }
 
     fn ghost_box(&self, at: (i32, i32)) -> Rect {
-        let w = (GHOST_W * self.layout.scale) as i32;
+        let reach = (SHRINK_REACH * self.layout.scale) as i32;
+        let w = (GHOST_W * self.layout.scale * ghost_share(at.1, self.layout.strip_top(), reach, GHOST_SMALL)) as i32;
         let h = w * 5 / 8;
         Rect::from_xywh(at.0 - w / 2, at.1 - h / 2, w, h)
     }
@@ -857,7 +1108,7 @@ impl OverviewView {
                 drag.moving = true;
                 if let Some(win) = self.cards.get(drag.card).map(|&i| &self.wins[i]) {
                     // (registered after the others, so it is drawn over them)
-                    let mut ghost = ThumbSet::new(Dwm, self.hwnd);
+                    let mut ghost = ThumbSet::new(Dwm, self.hwnd).with_origin(self.origin);
                     ghost.show(&[(win.item.hwnd, win.still(), ghost_box)]);
                     drag.ghost = Some(ghost);
                 }
@@ -901,9 +1152,26 @@ impl OverviewView {
         if let Some((win, desk)) = self.cards.get(drag.card).map(|&i| &self.wins[i]).zip(self.layout.tile_at(at.0, at.1))
             && win.desk != desk
         {
-            let hwnd = win.item.hwnd;
+            let (hwnd, still, place) = (win.item.hwnd, win.still(), win.place);
+            let from = self.ghost_box(at);
+            // (into the tile where the window will stand on that desktop; the new-desktop tile: its middle)
+            let tile = self.layout.tile_picture(desk);
+            let to = place.and_then(|(r, _)| self.layout.miniature(desk, self.mon.rect, r)).unwrap_or_else(|| scaled(tile, 0.5));
+            // its card goes at once, and the others slide into its place
+            self.gone.push(hwnd);
+            self.rearrange(cx);
+            if crate::settings::animations() {
+                // (registered after the cards' pictures, so it is drawn over them)
+                let mut fly = ThumbSet::new(Dwm, self.hwnd).with_origin(self.origin);
+                fly.show(&[(hwnd, still, from)]);
+                self.ghost_fly = Some(fly);
+                let m = self.motion.take().unwrap_or_else(|| Motion::new(SLIDE_MS, Vec::new()));
+                self.play(Motion { ghost: Some((from, to)), ..m }, cx);
+            }
             self.move_to(hwnd, desk, cx);
         }
+        // (the dragged picture goes only now, once the one going into the tile is on the screen)
+        drop(drag);
         cx.notify();
     }
 }
@@ -927,6 +1195,9 @@ impl Render for OverviewView {
         // (a ring is a layer of its own: a border would move the children, and DWM's pictures stay at the layout's places)
         let ring = |color: Hsla, radius: f32| div().absolute().top_0().left_0().size_full().rounded(px(radius)).border_2().border_color(color);
         let dragging = self.drag.as_ref().filter(|d| d.moving).map(|d| (d.card, self.layout.tile_at(d.at.0, d.at.1)));
+        let t = self.now_t();
+        let (strip_alpha, strip_dy, back) = self.strip_and_back(t);
+        let fill = with_alpha(fill, fill.a * back);
         // (on more than one screen the keyboard is in one view: only that one shows its selection)
         let keyboard = self.focus.is_focused(window);
 
@@ -959,13 +1230,13 @@ impl Render for OverviewView {
 
         for (card, &i) in self.cards.iter().enumerate() {
             let win = &self.wins[i];
-            let rect = self.layout.cards[card];
+            let (rect, alpha) = self.card_at(card, t);
             let within = |r: Rect| Rect::new(r.left - rect.left, r.top - rect.top, r.right - rect.left, r.bottom - rect.top);
             let selected = keyboard && card == self.selected;
             let icon = self.icons.get(&win.item.icon_key(self.icon_side())).cloned();
             let live = self.live.get(card).copied().unwrap_or(false);
             let title: SharedString = if win.item.title.trim().is_empty() { t!("(adsız)").into() } else { win.item.title.clone().into() };
-            let head = place(div(), within(self.layout.title(card)))
+            let head = place(div(), within(self.layout.title_in(rect)))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -991,7 +1262,7 @@ impl Render for OverviewView {
                         })),
                 );
             // (a live picture is drawn over this box by DWM; the large icon is for the windows that have none)
-            let body = place(div(), within(self.layout.picture(card)))
+            let body = place(div(), within(self.layout.picture_in(rect)))
                 .rounded(px(6.))
                 .bg(letterbox)
                 .flex()
@@ -1001,6 +1272,7 @@ impl Render for OverviewView {
             root = root.child(
                 place(div(), rect)
                     .id(("task-view-card", card))
+                    .when(alpha < 1.0, |d| d.opacity(alpha))
                     .rounded(px(10.))
                     .bg(wash)
                     .group("task-card")
@@ -1028,7 +1300,8 @@ impl Render for OverviewView {
             );
         }
 
-        for (desk, &rect) in self.layout.tiles.iter().enumerate() {
+        for (desk, &rest) in self.layout.tiles.iter().enumerate() {
+            let rect = moved(rest, 0, strip_dy);
             let within = |r: Rect| Rect::new(r.left - rect.left, r.top - rect.top, r.right - rect.left, r.bottom - rect.top);
             let new = desk == self.desks.len();
             let current = self.desks.get(desk).is_some_and(|d| d.current);
@@ -1036,7 +1309,7 @@ impl Render for OverviewView {
             let name: SharedString = if new { t!("Yeni masaüstü").into() } else { self.desk_name(desk) };
             let picture = self.desks.get(desk).and_then(|d| d.wallpaper.as_ref()).and_then(|p| self.wallpapers.get(p)).cloned();
             let closable = !new && self.desks.len() > 1;
-            let head = place(div(), within(self.layout.tile_title(desk)))
+            let head = place(div(), within(moved(self.layout.tile_title(desk), 0, strip_dy)))
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -1062,7 +1335,7 @@ impl Render for OverviewView {
                             })),
                     )
                 });
-            let body = place(div(), within(self.layout.tile_picture(desk)))
+            let body = place(div(), within(moved(self.layout.tile_picture(desk), 0, strip_dy)))
                 .rounded(px(4.))
                 .overflow_hidden()
                 .bg(letterbox)
@@ -1074,6 +1347,7 @@ impl Render for OverviewView {
             root = root.child(
                 place(div(), rect)
                     .id(("task-view-desk", desk))
+                    .when(strip_alpha < 1.0, |d| d.opacity(strip_alpha))
                     .rounded(px(8.))
                     .bg(if target { with_alpha(theme.accent, 0.45) } else if desk == self.shown { with_alpha(ink, 0.16) } else { wash })
                     .group("task-desk")
@@ -1099,7 +1373,7 @@ impl Render for OverviewView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorInfo, Rect, Seen, as_one, on_desk, screen_of, screens_from, watch};
+    use super::{MonitorInfo, Rect, Seen, Way, as_one, on_desk, screen_of, screens_from, slide_ways, watch};
 
     #[test]
     fn each_desktop_gets_its_own_windows_in_their_order() {
@@ -1128,6 +1402,20 @@ mod tests {
         assert_eq!(order(mon(2, 1920), vec![mon(1, 0), mon(2, 1920)]), [2, 1]);
         assert_eq!(order(mon(1, 0), vec![mon(1, 0), mon(2, 1920)]), [1, 2]);
         assert_eq!(order(mon(3, 0), Vec::new()), [3], "a list that cannot be read still has the screen under the pointer");
+    }
+
+    #[test]
+    fn cards_slide_from_where_they_were_and_new_ones_grow_in() {
+        let (a, b, c) = (Rect::new(0, 0, 100, 80), Rect::new(120, 0, 220, 80), Rect::new(240, 0, 340, 80));
+        // window 2 went: 3 slides into its place, 4 is new
+        let ways = slide_ways(&[(1, a), (2, b), (3, c)], &[(1, a), (3, b), (4, c)]);
+        assert!(ways[0].rests(), "the first stays");
+        assert_eq!(ways[1].frame, (c, b));
+        assert_eq!((ways[1].alpha, ways[1].pic_alpha), ((1.0, 1.0), (1.0, 1.0)));
+        assert_eq!(ways[2].frame.1, c);
+        assert!(c.covers(&ways[2].frame.0) && ways[2].frame.0 != c, "grows from a little smaller");
+        assert_eq!(ways[2].alpha, (0.0, 1.0));
+        assert!(slide_ways(&[(1, a)], &[(1, a)]).iter().all(Way::rests), "nothing moved: nothing to play");
     }
 
     #[test]

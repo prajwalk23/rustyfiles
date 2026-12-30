@@ -132,12 +132,27 @@ pub fn plan(shapes: &[(i32, i32)], desks: usize, work: Rect, screen: Rect, scale
 impl Overview {
     /// The title row of card `i`.
     pub fn title(&self, i: usize) -> Rect {
-        head(self.cards[i], self.pad, self.title)
+        self.title_in(self.cards[i])
     }
 
     /// The box of card `i`'s live picture.
     pub fn picture(&self, i: usize) -> Rect {
-        body(self.cards[i], self.pad, self.title)
+        self.picture_in(self.cards[i])
+    }
+
+    /// The title row of a card standing at `card` (on its way somewhere).
+    pub fn title_in(&self, card: Rect) -> Rect {
+        head(card, self.pad, self.title)
+    }
+
+    /// The picture's box of a card standing at `card`.
+    pub fn picture_in(&self, card: Rect) -> Rect {
+        body(card, self.pad, self.title)
+    }
+
+    /// The top of the desktops' row, when there is one.
+    pub fn strip_top(&self) -> Option<i32> {
+        self.tiles.first().map(|t| t.top)
     }
 
     /// The name row of tile `i`.
@@ -164,6 +179,40 @@ impl Overview {
     pub fn tile_at(&self, x: i32, y: i32) -> Option<usize> {
         self.tiles.iter().position(|t| t.contains(x, y))
     }
+}
+
+// ---------------------------------------------------------------- motion
+
+/// How far along a motion is at `t` (0 to 1 of its time): fast at first, coming to rest gently.
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// From `a` to `b`, `t` of the way.
+pub fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// A rectangle from `a` to `b`, `t` of the way, edge by edge.
+pub fn mix_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    let e = |x: i32, y: i32| mix(x as f32, y as f32, t).round() as i32;
+    Rect::new(e(a.left, b.left), e(a.top, b.top), e(a.right, b.right), e(a.bottom, b.bottom))
+}
+
+/// `r` made `k` times as large about its middle.
+pub fn scaled(r: Rect, k: f32) -> Rect {
+    let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+    let (w, h) = (r.width() as f32 * k / 2.0, r.height() as f32 * k / 2.0);
+    Rect::new((cx - w).round() as i32, (cy - h).round() as i32, (cx + w).round() as i32, (cy + h).round() as i32)
+}
+
+/// How much of its size a dragged picture keeps with the pointer at height `y`: all of it until `reach` above the desktops' row,
+/// then less and less, down to `small` over the row (as Windows' own shrinks a window dragged towards a desktop).
+pub fn ghost_share(y: i32, strip_top: Option<i32>, reach: i32, small: f32) -> f32 {
+    let Some(top) = strip_top else { return 1.0 };
+    let near = ((y - (top - reach)) as f32 / reach.max(1) as f32).clamp(0.0, 1.0);
+    mix(1.0, small, near)
 }
 
 fn head(r: Rect, pad: i32, h: i32) -> Rect {
@@ -295,6 +344,34 @@ mod tests {
         assert_eq!(neighbour(&cards, 3, Dir::Down), 0, "from the last row round to the first");
         assert_eq!(neighbour(&cards, 4, Dir::Up), 1);
         assert_eq!(neighbour(&[], 3, Dir::Up), 0);
+    }
+
+    #[test]
+    fn a_motion_starts_fast_and_comes_to_rest_where_it_was_going() {
+        assert_eq!((ease_out(0.0), ease_out(1.0), ease_out(-1.0), ease_out(2.0)), (0.0, 1.0, 0.0, 1.0));
+        assert!(ease_out(0.5) > 0.5, "more than half the way in half the time");
+        let mut last = 0.0;
+        for i in 0..=20 {
+            let e = ease_out(i as f32 / 20.0);
+            assert!(e >= last);
+            last = e;
+        }
+        let (a, b) = (Rect::new(0, 0, 100, 50), Rect::new(200, 100, 400, 300));
+        assert_eq!((mix_rect(a, b, 0.0), mix_rect(a, b, 1.0)), (a, b));
+        assert_eq!(mix_rect(a, b, 0.5), Rect::new(100, 50, 250, 175));
+        let half = scaled(b, 0.5);
+        assert_eq!((half.left + half.right, half.top + half.bottom), (b.left + b.right, b.top + b.bottom), "the same middle");
+        assert_eq!((half.width(), half.height()), (100, 100));
+    }
+
+    #[test]
+    fn a_dragged_picture_shrinks_only_near_the_desktops() {
+        assert_eq!(ghost_share(100, Some(900), 200, 0.5), 1.0, "far above");
+        assert_eq!(ghost_share(700, Some(900), 200, 0.5), 1.0, "where it starts");
+        assert_eq!(ghost_share(800, Some(900), 200, 0.5), 0.75);
+        assert_eq!(ghost_share(900, Some(900), 200, 0.5), 0.5, "over the row");
+        assert_eq!(ghost_share(1000, Some(900), 200, 0.5), 0.5);
+        assert_eq!(ghost_share(950, None, 200, 0.5), 1.0, "no desktops, no row");
     }
 
     #[test]

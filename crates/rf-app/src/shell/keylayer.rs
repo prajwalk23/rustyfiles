@@ -75,6 +75,11 @@ pub fn digits_wanted(role: Role, win_key: bool, dock_enabled: bool, leave: bool)
     role == Role::Dock && win_key && dock_enabled && !leave
 }
 
+/// Whether Win+Tab is ours beside Explorer too: the Dock runs and its task view is chosen over Windows'.
+pub fn task_view_wanted(role: Role, own: bool, dock_enabled: bool) -> bool {
+    role == Role::Dock && own && dock_enabled
+}
+
 /// Whether the replacement-shell chords are ours: the Windows-key switch is on and Explorer is absent
 /// (`mode` is what the host last saw; `None` leaves them to Windows).
 pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
@@ -203,7 +208,7 @@ pub trait Actions {
     fn open_windows_settings(&mut self);
     /// Win+X: the Start button's menu of system tools, which only Explorer opens for that key. False when there is no Dock to open it.
     fn open_system_menu(&mut self) -> bool;
-    /// Win+Tab with no Explorer: our window switcher, open until a window is chosen (Explorer's Task View is not there). False when
+    /// Win+Tab where it is ours (no Explorer, or our task view chosen over Windows'): our task view. False when
     /// it could not be opened.
     fn open_task_view(&mut self) -> bool;
     /// Win+Shift+S: our screen snip.
@@ -331,11 +336,11 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
         }
         Posted::WinCombo(Combo::TaskView) => {
             if log_only {
-                a.log("win+tab: would open the window switcher (log only)");
+                a.log("win+tab: would open the task view (log only)");
             } else if a.open_task_view() {
-                a.log("win+tab: the window switcher");
+                a.log("win+tab: the task view");
             } else {
-                a.log("win+tab: the window switcher could not be opened");
+                a.log("win+tab: the task view could not be opened");
             }
         }
         Posted::WinCombo(Combo::Search) => {
@@ -493,7 +498,6 @@ impl Actions for GpuiActions<'_> {
             // (however the switcher closes, the chord of this opening is over: without this it would go on swallowing Tab, the arrows,
             // Enter and Escape for a switcher that is gone)
             on_closed: Some(Rc::new(move |_how: Closing, _cx: &mut App| shared.chord_closed(seq))),
-            keep: Default::default(),
         };
         switcher::open(req, self.cx)
     }
@@ -906,6 +910,7 @@ fn apply(cx: &mut App, role: Role) {
     let dock_enabled = dock_in_charge(role, crate::dock::parts::host_wanted(s), probes.dock_answers);
     let win_e = win_e_wanted(role, probes.default_fm, dock_enabled);
     let task_manager = task_manager_wanted(role, s.hypertask_key, probes.hypertask, dock_enabled);
+    let task_view = task_view_wanted(role, s.dock_own_task_view, dock_enabled);
     let search_tap = search_tap_wanted(role, s, dock_enabled);
     // (desktop only: there is no Dock to show the volume, so Windows' pop-up stays)
     let volume = volume_keys_wanted(role, s.dock_hide_volume_popup && !s.desktop_only, dock_enabled, mode);
@@ -918,7 +923,7 @@ fn apply(cx: &mut App, role: Role) {
         cx.set_global(PanelOwner { _claim: claim });
     }
     let owner = cx.has_global::<PanelOwner>();
-    if !win && !alt && !win_e && !task_manager && !search_tap && !volume && !owner {
+    if !win && !alt && !win_e && !task_manager && !task_view && !search_tap && !volume && !owner {
         stop_because(cx, "no shortcuts wanted");
         if role == Role::Dock { note_hook(win, alt, true); }
         return;
@@ -949,6 +954,7 @@ fn apply(cx: &mut App, role: Role) {
     shared.set_emoji(emoji && host.installed);
     if !history || !host.installed { shared.set_history(false); }
     shared.set_task_manager(task_manager && host.installed);
+    shared.set_task_view(task_view && host.installed);
     shared.set_volume(volume && host.installed);
     VOLUME_KEYS.store(volume && host.installed && !host.log_only, std::sync::atomic::Ordering::Relaxed);
     shared.set_grave_left(grave_left);
@@ -1003,6 +1009,12 @@ fn apply(cx: &mut App, role: Role) {
             let what = "the volume keys are ours, without Windows' pop-up";
             line = if win || alt || win_e || task_manager || emoji || history || search_tap { format!("{line}; {what}") } else { format!("keys: ready - {what}") };
         }
+        if task_view && !combos {
+            if !line.ends_with("- ") {
+                line.push_str("; ");
+            }
+            line.push_str("Win+Tab opens our task view");
+        }
         if line != host.last_ready {
             log::info!("{line}");
             host.last_ready = line;
@@ -1052,6 +1064,7 @@ fn stop_because(cx: &mut App, why: &str) {
         shared.set_wanted(false, false);
         shared.set_win_e(false);
         shared.set_task_manager(false);
+        shared.set_task_view(false);
         shared.set_volume(false);
     }
     VOLUME_KEYS.store(false, std::sync::atomic::Ordering::Relaxed);

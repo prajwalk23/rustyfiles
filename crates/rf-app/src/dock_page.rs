@@ -771,10 +771,10 @@ fn start_rows() -> Vec<Entry> {
             "dock-own-task-view",
             "dock_own_task_view",
             Start,
-            Needs::TaskViewButton,
+            dock,
             L::AppWindow,
             t!("rustyfiles'ın görev görünümünü kullan"),
-            Some(t!("Görev görünümü düğmesi Windows'unki yerine rustyfiles'ın açık pencereler panelini açar. Kapalıyken Windows'unki açılır (Win+Tab); rustyfiles Windows kabuğuyken her zaman rustyfiles'ınki açılır.")),
+            Some(t!("Görev görünümü düğmesi ve Win+Tab, Windows'unki yerine rustyfiles'ın görev görünümünü açar: açık pencereler ve sanal masaüstleri. Pencereleri masaüstleri arasında taşımak için Windows 11 24H2 veya yenisi gerekir. rustyfiles Windows kabuğuyken her zaman rustyfiles'ınki açılır.")),
             Control::Switch(|s| s.dock_own_task_view, |s, v| s.dock_own_task_view = v),
         ),
         e(
@@ -2910,7 +2910,7 @@ mod tests {
                 assert!(e.needs.met(&off), "the switch that starts the dock must work while the dock is off");
                 assert_eq!(e.state(&off), RowState::Live);
             } else {
-                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::TaskViewButton | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands), "{}", e.field);
+                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands), "{}", e.field);
                 assert!(!e.needs.met(&off), "{} must not be usable while the dock is off", e.field);
                 assert!(e.needs.met(&on));
                 assert!(!e.needs.reason().is_empty());

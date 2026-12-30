@@ -44,11 +44,11 @@ pub fn forget_icons() {
     ICONS.with(|c| c.borrow_mut().clear());
 }
 
-fn cached_icon(key: &str) -> Option<Arc<RenderImage>> {
+pub(super) fn cached_icon(key: &str) -> Option<Arc<RenderImage>> {
     ICONS.with(|c| c.borrow().get(key).cloned())
 }
 
-fn remember_icon(key: String, img: Arc<RenderImage>) {
+pub(super) fn remember_icon(key: String, img: Arc<RenderImage>) {
     ICONS.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= ICON_CACHE_MAX {
@@ -59,7 +59,7 @@ fn remember_icon(key: String, img: Arc<RenderImage>) {
 }
 
 /// The picture GPUI draws from the shell's bitmap (straight BGRA, as the dock's icons are).
-fn to_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
+pub(super) fn to_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
@@ -89,8 +89,6 @@ pub struct SwitcherView {
     _guard: Option<Task<()>>,
     /// The keys come from the host's keyboard hook: only a click outside puts the window away on its own.
     hooked: bool,
-    /// Where the button that opened it is (empty: none): the guard leaves a click there to the button.
-    keep: rf_win::dock::Rect,
     /// While a target window is being moved on a background thread, ignore transient deactivation until this deadline.
     moving_until: Option<Instant>,
     /// The side, in px, the icons are asked for (part of their key: another monitor's scale is another bitmap).
@@ -174,7 +172,7 @@ fn should_dismiss_on_deactivation(hooked: bool, been_active: bool, held_open: bo
 
 impl SwitcherView {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(session: Session, layout: Layout, work: rf_win::dock::Rect, previous: isize, dark: bool, hooked: bool, keep: rf_win::dock::Rect, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Session, layout: Layout, work: rf_win::dock::Rect, previous: isize, dark: bool, hooked: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut chord = Chord::new();
         chord.open_by_command();
         // losing the activation (the user clicked another window, an app took the foreground) puts the switcher away, once it has
@@ -210,7 +208,6 @@ impl SwitcherView {
             _watch: None,
             _guard: None,
             hooked,
-            keep,
             moving_until: None,
             icon_px,
             icons: HashMap::new(),
@@ -284,7 +281,7 @@ impl SwitcherView {
     /// switcher that never got the keyboard from sitting over the monitor for ever. (The decision is `watch::should_dismiss`.)
     fn start_guard(&mut self, cx: &mut Context<Self>) {
         let mut grace_since = std::time::Instant::now();
-        let (hwnd, rect, keep) = (self.hwnd, self.layout.window, self.keep);
+        let (hwnd, rect) = (self.hwnd, self.layout.window);
         self._guard = Some(cx.spawn(async move |this, cx| {
             let mut was_down = geo::any_button_down();
             let mut been_front = false;
@@ -309,7 +306,7 @@ impl SwitcherView {
                     down,
                     cursor: geo::cursor(),
                     rect,
-                    keep,
+                    keep: Default::default(),
                 };
                 was_down = down;
                 if watch::should_dismiss_for(&look, hooked, held) {
@@ -817,7 +814,7 @@ mod tests {
 const POINTER_SLACK: f32 = 12.0;
 
 /// Whether the pointer still rests where it did (`None` for either: it cannot be told, so it counts as moved).
-fn pointer_rests(rest: Option<(i32, i32)>, now: Option<(i32, i32)>, slack: i32) -> bool {
+pub(super) fn pointer_rests(rest: Option<(i32, i32)>, now: Option<(i32, i32)>, slack: i32) -> bool {
     matches!((rest, now), (Some(a), Some(b)) if (a.0 - b.0).abs() <= slack && (a.1 - b.1).abs() <= slack)
 }
 

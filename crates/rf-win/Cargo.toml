@@ -33,6 +33,10 @@ windows-core.workspace = true
 windows-collections.workspace = true
 notify.workspace = true
 windows-registry = "0.6"
+# virtual desktops for the task view (vdesk.rs): switching and moving windows have no public API. MIT, Windows 11 24H2 and later.
+winvd = "0.0.49"
+# winvd's own version of the Windows bindings, for the window handle and GUID it takes
+windows-058 = { package = "windows", version = "0.58", features = ["Win32_Foundation"] }
 rayon.workspace = true
 # the duplicate finder's content hashes (#1378); the same crate rf-nearby already uses
 blake3 = "1"

@@ -121,6 +121,8 @@ pub struct Shared {
     clip_until: AtomicU64,
     /// Ctrl+Shift+Esc is ours: it opens the HyperTask add-on instead of Windows' Task Manager (a setting, off unless asked for).
     task_manager_on: AtomicBool,
+    /// Win+Tab is ours beside Explorer too: it opens our task view (a setting, off unless asked for).
+    task_view_on: AtomicBool,
     /// The volume keys are ours beside Explorer, so that its volume pop-up does not come up (a setting, off unless asked for).
     volume_on: AtomicBool,
     /// Alt+` (the key above Tab) is left to the program in front: it does not open the switcher (a setting, off unless asked for;
@@ -172,6 +174,7 @@ impl Shared {
             search_on: AtomicBool::new(false),
             panels_on: AtomicU8::new(0),
             task_manager_on: AtomicBool::new(false),
+            task_view_on: AtomicBool::new(false),
             volume_on: AtomicBool::new(false),
             grave_left: AtomicBool::new(false),
             snip_left: AtomicBool::new(false),
@@ -331,6 +334,15 @@ impl Shared {
             _ => return false,
         };
         self.panels_on.load(Ordering::Relaxed) & bit != 0
+    }
+
+    pub fn task_view_on(&self) -> bool {
+        self.task_view_on.load(Ordering::Relaxed)
+    }
+
+    /// Win+Tab is to be taken ([`Shared::task_view_on`]).
+    pub fn set_task_view(&self, on: bool) {
+        self.task_view_on.store(on, Ordering::Relaxed);
     }
 
     pub fn task_manager_on(&self) -> bool {

@@ -880,9 +880,8 @@ pub(super) fn press_start(mon: MonId, cx: &mut App) {
     }
 }
 
-/// What a click on the Task View button does: Windows' Task View (Win+Tab), or our own (the window switcher, which a second click
-/// closes) when the setting asks for it or Windows' is not there (rustyfiles as the shell, issue 4366). `keep`: the button, screen
-/// px.
+/// What a click on the Task View button does: Windows' Task View (Win+Tab), or our own (which a second click closes) when the
+/// setting asks for it or Windows' is not there (rustyfiles as the shell, issue 4366). `keep`: the button, screen px.
 fn press_task_view(keep: rf_win::dock::Rect, cx: &mut App) {
     super::panel::close(rf_win::dock::panel::CloseCause::ClickOutside, cx);
     let own = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_own_task_view);

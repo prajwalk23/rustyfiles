@@ -26,6 +26,7 @@ pub mod chord;
 pub mod hook;
 pub mod layout;
 pub mod mru;
+pub mod overview;
 pub mod rules;
 pub mod select;
 pub mod session;

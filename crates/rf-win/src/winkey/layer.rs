@@ -223,7 +223,8 @@ impl KeyLayer {
                         return false;
                     }
                     let owns_combo = (self.shared.win_on() && self.shared.combos_on())
-                        || (k.vk == VK_E && self.shared.win_e_on());
+                        || (k.vk == VK_E && self.shared.win_e_on())
+                        || (k.vk == super::machine::VK_TAB && self.shared.task_view_on());
                     if !owns_combo {
                         return false;
                     }
@@ -305,7 +306,7 @@ impl KeyLayer {
             if !self.win.any_down() {
                 self.combo_masked = false;
             }
-        } else if (win_key || self.shared.win_e_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
+        } else if (win_key || self.shared.win_e_on() || self.shared.task_view_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
             let shell_combos = win_key && self.shared.combos_on();
             // A permission for one key must never enable the other, Win+Tab or Win+Space.
             use crate::shellhost::input_panel::View;
@@ -314,7 +315,9 @@ impl KeyLayer {
                 VK_V => self.shared.history_on() && (shell_combos || self.shared.panel_available(View::Clipboard)),
                 _ => false,
             };
-            let panel_key = if own_panel { !stand_down } else { shell_combos };
+            // (our task view chosen over Windows': Win+Tab is ours beside Explorer too, except over a full-screen program)
+            let own_task_view = k.vk == super::machine::VK_TAB && self.shared.task_view_on();
+            let panel_key = if own_panel { !stand_down } else { shell_combos || (own_task_view && !stand_down) };
             // A chord the user keeps for another program (issue 4296): it is still followed, so that the hold is no tap and its repeats
             // are no second chord, but nothing is swallowed, masked or posted.
             let left = |c: super::machine::Combo| match c {
@@ -344,6 +347,7 @@ impl KeyLayer {
                 WinOutcome::Combo(c) if left(c) => {}
                 WinOutcome::Combo(c)
                     if own_panel
+                        || (own_task_view && c == super::machine::Combo::TaskView)
                         || (shell_combos
                             && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications)
 )
@@ -1401,6 +1405,20 @@ mod tests {
         let r = rig_with(true, false, log_only);
         r.shared.set_combos(true);
         r
+    }
+
+    #[test]
+    fn win_and_tab_is_ours_beside_explorer_with_our_task_view_chosen() {
+        use crate::winkey::Combo;
+        // (with and without the Windows key itself being ours: its tap is another setting)
+        for win_key in [false, true] {
+            let mut r = rig_with(win_key, false, false);
+            r.shared.set_task_view(true);
+            r.win_down(VK_LWIN);
+            assert!(r.feed.push_raw(0x09, 0x0F, 0, true), "the press of Tab is taken");
+            assert!(r.feed.push_raw(0x09, 0x0F, 0, false), "and its release");
+            assert_eq!(r.posted().iter().filter(|p| **p == Posted::WinCombo(Combo::TaskView)).count(), 1);
+        }
     }
 
     #[test]

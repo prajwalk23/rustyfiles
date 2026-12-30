@@ -20,6 +20,7 @@
 //! the window that was in front before its place back.
 
 pub mod keys;
+mod overview;
 mod plate;
 mod view;
 
@@ -53,14 +54,11 @@ pub struct OpenRequest {
     /// host can tell its chord (`Chord::closed_elsewhere`): otherwise its chord would stay open and go on swallowing Tab, the
     /// arrows, Enter and Escape for a switcher that is gone.
     pub on_closed: Option<Rc<dyn Fn(Closing, &mut App)>>,
-    /// Where the button that opens it is, screen px (empty: no button): the watch for clicks outside leaves a click there to the
-    /// button, which closes the switcher itself.
-    pub keep: rf_win::dock::Rect,
 }
 
 impl Default for OpenRequest {
     fn default() -> Self {
-        OpenRequest { scope: Scope::AllWindows, backwards: false, hooked: false, on_closed: None, keep: Default::default() }
+        OpenRequest { scope: Scope::AllWindows, backwards: false, hooked: false, on_closed: None }
     }
 }
 
@@ -92,24 +90,30 @@ pub fn open_preview(cx: &mut App) -> bool {
     open(OpenRequest::default(), cx)
 }
 
-/// Win+Tab with no Explorer (issue 4366): the first press opens the switcher to stay and every later press while it is open
-/// steps the selection forward. The keyboard layer takes each Win+Tab press before the switcher window can see the Tab key
-/// so a later press that only asked to open again left the selection where it was.
+/// Win+Tab, where the keyboard layer takes it: the task view ([`overview`]). Another press while it is open puts it away, as
+/// Windows' own does; with no Explorer it steps to the next card instead (issue 4366: the keyboard layer takes each press
+/// before the view can see the Tab key).
 pub fn open_task_view(cx: &mut App) -> bool {
-    if is_open(cx) {
-        apply_effect(Effect::Step { backwards: false }, cx);
+    if overview::is_open(cx) {
+        if rf_win::desktop::showdesktop::explorer_running() {
+            overview::close(overview::Exit::Cancel, cx);
+        } else {
+            overview::step(cx);
+        }
         return true;
     }
-    open(OpenRequest::default(), cx)
+    close(Closing::LostForeground, cx);
+    overview::open(Default::default(), cx)
 }
 
-/// The Dock's Task View button, at `keep` (screen px): the first click opens the switcher to stay, a click while it is open puts it
+/// The Dock's Task View button, at `keep` (screen px): the first click opens the task view, a click while it is open puts it
 /// away, as Windows' own button does.
 pub fn toggle_task_view(keep: rf_win::dock::Rect, cx: &mut App) {
-    if is_open(cx) {
-        close(Closing::Cancelled, cx);
+    if overview::is_open(cx) {
+        overview::close(overview::Exit::Cancel, cx);
     } else {
-        open(OpenRequest { keep, ..Default::default() }, cx);
+        close(Closing::LostForeground, cx);
+        overview::open(keep, cx);
     }
 }
 
@@ -120,6 +124,8 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     if is_open(cx) {
         return true;
     }
+    // (Alt+Tab over the task view: the switcher takes its place)
+    overview::close(overview::Exit::Leave, cx);
     let started = Instant::now();
     let Some(mon) = rf_win::switcher::monitor_at_cursor() else {
         log::warn!("switcher: no monitor under the pointer");
@@ -152,10 +158,9 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         ..Default::default()
     };
     let hooked = req.hooked;
-    let keep = req.keep;
     // (read before the switcher's own window is there)
     let take_front = !hooked || rf_win::switcher::pointer_is_held();
-    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, keep, window, cx)));
+    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx)));
     let handle = match opened {
         Ok(h) => h,
         Err(e) => {

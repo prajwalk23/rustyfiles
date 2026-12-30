@@ -135,6 +135,15 @@ impl<A: ThumbApi> ThumbSet<A> {
             .collect()
     }
 
+    /// Moves the only picture of a set to another box (the card being dragged in the task view).
+    pub fn move_one(&mut self, boxr: Rect) -> bool {
+        let [thumb] = self.registered[..] else { return false };
+        let size = self.api.source_size(thumb).unwrap_or((0, 0));
+        let at = fit_picture(size, boxr);
+        let sent = Rect::new(at.left + self.origin.0, at.top + self.origin.1, at.right + self.origin.0, at.bottom + self.origin.1);
+        self.api.place(thumb, sent).is_ok()
+    }
+
     /// How many pictures are registered now.
     pub fn count(&self) -> usize {
         self.registered.len()

@@ -39,7 +39,7 @@ For every new release, change only the fourth number of the version, `x.x.x.N`: 
 - The fourth number goes from 1 to 999.
 - Every later tag needs a fourth number, also after the first three change: a plain `v1.3.6` ranks below `v1.3.5.1`, and
   installed copies would not take it.
-- Updates and release links point at `prajwalk23/rustyfiles` (`REPO` and `NIGHTLY_REPO` in `installer.rs`, `RELEASES_URL`,
+- Updates and release links point at `prajwalk23/rustyfiles` (`REPO` in `installer.rs`, `RELEASES_URL`,
   `NOTES_URL`). Keep them there.
 
 ## Architecture

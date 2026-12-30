@@ -222,7 +222,7 @@ pub static SUBS: [SubInfo; 60] = [
     // System (design 1.11, M21): General's language and backup, the updates from About, Advanced's pages; the speed test is a part
     // of Diagnostics, the thumbnail cache of Performance, and "Developer" was named for what it held, the terminal and the editor
     s(Sub::GeneralLanguage, Cat::Advanced, L::Languages, "Dil ve bölge", "Arayüzün dili, tarih ve boyut biçimi", true),
-    s(Sub::Updates, Cat::Advanced, L::Download, "Güncellemeler", "Güncelleme denetimi, güncelleme kanalı, yenilikler", true),
+    s(Sub::Updates, Cat::Advanced, L::Download, "Güncellemeler", "Güncelleme denetimi, yenilikler", true),
     s(Sub::GeneralBackup, Cat::Advanced, L::Archive, "Yedekleme ve sıfırlama", "Ayarları dışa ve içe aktarma, ayar dosyası, tümünü sıfırlama", true),
     s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Çizim yöntemi, küçük resim önbelleği", true),
     s(Sub::Admin, Cat::Advanced, L::ShieldCheck, "İzinler", "Yönetici izni gereken özellikler", true),

@@ -227,7 +227,7 @@ impl LeftIsland {
         let shown = plan::shown_search(self.search);
         let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
-        let icons = usize::from(show_logo) + usize::from(shown.is_some() && button);
+        let icons = usize::from(show_logo) + usize::from(show_logo && plan::task_view()) + usize::from(shown.is_some() && button);
         icons as f32 * (plan::MERGED_ICON - icon)
     }
 
@@ -245,6 +245,12 @@ impl LeftIsland {
         let mut cur = plan::MERGED_PAD;
         let mut extra = 0.0f32;
         if show_logo {
+            let f = rf_win::dock::magnify::factor(pointer - (cur + slot_w / 2.0), strength, presence);
+            extra += (f - 1.0) * base_icon;
+            cur += slot_w;
+        }
+        if show_logo && plan::task_view() {
+            cur += plan::merged_gap();
             let f = rf_win::dock::magnify::factor(pointer - (cur + slot_w / 2.0), strength, presence);
             extra += (f - 1.0) * base_icon;
             cur += slot_w;
@@ -874,6 +880,23 @@ pub(super) fn press_start(mon: MonId, cx: &mut App) {
     }
 }
 
+/// What a click on the Task View button does: Windows' Task View (Win+Tab) beside Explorer; with rustyfiles as the shell
+/// Explorer's is not there (issue 4366), so our own window switcher opens.
+fn press_task_view(cx: &mut App) {
+    super::panel::close(rf_win::dock::panel::CloseCause::ClickOutside, cx);
+    if rf_win::desktop::showdesktop::explorer_running() {
+        rf_win::dock::triggers::task_view();
+    } else {
+        crate::shell::switcher::open_task_view(cx);
+    }
+}
+
+/// The Task View button's picture: two squares, one over the other. `k`: the px a dock unit of this button takes.
+fn task_view_glyph(k: f32, front: Hsla, back: Hsla) -> Div {
+    let square = |at: f32, fill: Hsla| div().absolute().left(px(at * k)).top(px(at * k)).size(px(13. * k)).rounded(px(3. * k)).bg(fill);
+    div().relative().size(px(19. * k)).child(square(0.0, back)).child(square(6.0, front))
+}
+
 /// Whether the logo and the search field open our own Start panel (the setting "rustyfiles Başlat menüsünü kullan"; on by default).
 fn own_start(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_own_start)
@@ -1004,7 +1027,9 @@ impl Render for LeftIsland {
             }
         };
         let logo_mag = if show_logo { mag_at(plan::MERGED_PAD + slot_w / 2.0) } else { 1.0 };
-        let search_center = plan::MERGED_PAD + if show_logo { slot_w + plan::merged_gap() } else { 0.0 } + slot_w / 2.0;
+        let show_task_view = show_logo && plan::task_view();
+        let task_view_mag = if show_task_view { mag_at(plan::MERGED_PAD + slot_w + plan::merged_gap() + slot_w / 2.0) } else { 1.0 };
+        let search_center = plan::MERGED_PAD + if show_logo { slot_w + plan::merged_gap() } else { 0.0 } + if show_task_view { slot_w + plan::merged_gap() } else { 0.0 } + slot_w / 2.0;
         let search_mag = if shown.is_some() && button { mag_at(search_center) } else { 1.0 };
         let compact_removed = if compact_thin { self.leading_compact_removed(self.shared_sq_icon, cx) } else { 0.0 };
         let pins_base = if self.pins_n > 0 { self.wanted_length(cx) - compact_removed - pins_extra(self.pins_n) - plan::left_trailing_pad(merged) + PIN_START_GAP } else { 0.0 };
@@ -1073,6 +1098,39 @@ impl Render for LeftIsland {
                     press_start(mon, cx);
                 }
             });
+
+        // Task View, right after Start: an icon of the row like the apps', with the two squares of Windows' own button
+        let task_view = show_task_view.then(|| {
+            let size = logo_base * task_view_mag;
+            let tk = k * (size / plan::LOGO);
+            let hover = pal.hover_fill().hsla();
+            div()
+                .id("dock-task-view")
+                .flex_shrink_0()
+                .when(!vertical, |d| d.ml(px((lead_gap + non_compact_pad) * k)).mr(px(non_compact_pad * k)))
+                .when(vertical, |d| d.mt(px((lead_gap + non_compact_pad) * k)).mb(px(non_compact_pad * k)))
+                .size(px(size * k))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8. * tk))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(plate))
+                .child(task_view_glyph(tk, pal.text().hsla(), secondary))
+                .on_click(move |ev, _, cx| {
+                    if is_left_click(ev) {
+                        press_task_view(cx);
+                    }
+                })
+                .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| {
+                    // (with Shift the island's own handler opens the dock's menu)
+                    if !ev.modifiers.shift {
+                        cx.stop_propagation();
+                        me.open_glass_menu(cx);
+                    }
+                }))
+        });
 
         let search_btn_size = search_btn_base * search_mag;
         let search_k = if button { k * (search_btn_size / plan::SEARCH_BUTTON) } else { k };
@@ -1351,7 +1409,7 @@ impl Render for LeftIsland {
                         DockEdge::Right => d.items_end().pr(foot),
                         DockEdge::Left => d.items_start().pl(foot),
                     }
-                }).when(show_logo, |d| d.child(logo)).children(search).children(weather)
+                }).when(show_logo, |d| d.child(logo)).children(task_view).children(search).children(weather)
                 // (the launchers stand at the right end, also when the island is wider than its content)
                 .when(launchers.is_some(), |d| d.child(div().flex_1().when(!vertical, |s| s.min_w(px(PIN_START_GAP * k))).when(vertical, |s| s.min_h(px(PIN_START_GAP * k)))))
                 .children(launchers))

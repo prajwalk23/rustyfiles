@@ -22,13 +22,19 @@ pub fn left_controls_secondary(search: rf_win::dock::monitors::Search) -> Vec<Bo
     use rf_win::dock::monitors::Search;
     let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
     let logo = [plan::SIDE_PAD, y(plan::LOGO), plan::LOGO, plan::LOGO];
+    let mut out = vec![logo];
+    // the Task View button, right after Start
+    if plan::task_view() {
+        out.push([plan::SIDE_PAD + plan::LOGO + plan::LOGO_GAP, y(plan::LOGO), plan::LOGO, plan::LOGO]);
+    }
     // (the search as the setting shows it: none when it is hidden, see `plan::shown_search`)
     let (w, h) = match plan::shown_search(search) {
         Some(Search::Field) => (plan::SEARCH_W, plan::SEARCH_H),
         Some(Search::Button) => (plan::SEARCH_BUTTON, plan::SEARCH_BUTTON),
-        None => return vec![logo],
+        None => return out,
     };
-    vec![logo, [plan::SIDE_PAD + plan::LOGO + plan::LOGO_GAP, y(h), w, h]]
+    out.push([plan::search_left(), y(h), w, h]);
+    out
 }
 
 /// A secondary monitor's right island's controls: the clock and, when there is one, the bell, in the order and at the distances

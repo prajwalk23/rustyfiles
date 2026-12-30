@@ -25,7 +25,7 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         Sub::FilesSizes => &[(Sub::FileSearch, "rustyfiles'ın ad dizini (hızlı)")],
         Sub::AppearanceWindow => &[(Sub::AppearanceGlass, "Düz Dock (camsız)")],
         // (design 1.13: the other two of the five "compact" places, and the Dock's tray, whose homes are their own pages)
-        Sub::AppearanceText => &[(Sub::FilesView, "Sıkışık öğeler"), (Sub::AppearanceWindow, "Kompakt menüler"), (Sub::DockRight, "Tepsi simgeleri sık dursun")],
+        Sub::AppearanceText => &[(Sub::FilesView, "Sıkışık öğeler"), (Sub::AppearanceWindow, "Menü boyutu"), (Sub::DockRight, "Tepsi simgeleri sık dursun")],
         // (design 1.2.2: the two other places glass is, whose homes are elsewhere)
         Sub::AppearanceGlass => &[(Sub::DockAltTab, "Değiştiricinin arkasında cam"), (Sub::WindowsDialogs, "Aç / Kaydet penceresinde de HyperGlass")],
         Sub::DockGeneral => &[(Sub::Desktop, "Masaüstü simgelerini göster")],
@@ -37,7 +37,7 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         // (design 1.9.2: the keys whose home is another page, shown with the ones that work everywhere; links, not second switches,
         // so one setting stays one row; the Windows key and Alt+Tab joined when the Dock's parts got their switches, M28)
         // (design 1.12: the update rows went to System › Updates, M21; people looked for them on About)
-        Sub::About => &[(Sub::Updates, "Güncelleme kanalı")],
+        Sub::About => &[(Sub::Updates, "Güncellemeleri kendiliğinden denetle ve indir")],
         // (design 1.13: the Dock has a performance mode of its own, on the Glass page)
         Sub::Performance => &[(Sub::AppearanceGlass, "Dock performans kipi")],
         // (HyperTask's key is on its add-on's page, M23: the link shows only while HyperTask is installed, `related_rows`)

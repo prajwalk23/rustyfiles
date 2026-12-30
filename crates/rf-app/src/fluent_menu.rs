@@ -279,9 +279,9 @@ fn pending_expired(since: Option<Instant>, now: Instant) -> bool {
 fn menu_w() -> f32 {
     sized(if crate::settings::compact_menus() { 280. } else { 300. })
 }
-/// The quick bar's button row height: lower with compact menus.
+/// The quick bar's button row height: lower with compact and medium menus.
 fn quick_row_h() -> f32 {
-    sized(if crate::settings::compact_menus() { 36. } else { 44. })
+    sized(if crate::settings::compact_menus() { 36. } else if crate::settings::medium_menus() { 40. } else { 44. })
 }
 /// Space below the quick bar's divider, matching an ordinary `Item::Separator`'s bottom half (issue 2664).
 fn quick_sep_bottom(m: &Metrics) -> f32 {

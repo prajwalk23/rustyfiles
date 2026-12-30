@@ -33,14 +33,13 @@ const fn tile(id: &'static str, title: Option<&'static str>, home: Option<Sub>) 
     Tile { id, title, home }
 }
 
-/// The twelve, in the FAQ's order (design 1.H): how rustyfiles runs, glass, the icons' growth, the update channel, the taskbar that
-/// slides up, HyperIsland, Alt+Tab, live wallpapers, every command, every tray icon, the taskbar layout, where folders from other
-/// programs open.
-pub(crate) const MOST_ASKED: [Tile; 12] = [
+/// The eleven, in the FAQ's order (design 1.H): how rustyfiles runs, glass, the icons' growth, the taskbar that slides up,
+/// HyperIsland, Alt+Tab, live wallpapers, every command, every tray icon, the taskbar layout, where folders from other programs
+/// open.
+pub(crate) const MOST_ASKED: [Tile; 11] = [
     tile("preset:run_mode", Some("rustyfiles nasıl çalışsın"), Some(Sub::WindowsExplorer)),
     tile("preset:glass", Some("Cam"), Some(Sub::AppearanceGlass)),
     tile("dock_magnify", None, None),
-    tile("beta_updates", Some("Güncelleme kanalı"), None),
     tile("shell_taskbar_fully_hidden", None, None),
     tile("dock_hyperisland", None, None),
     // (the switcher's own switch since M28, the Alt+Tab page's hero)
@@ -120,11 +119,10 @@ fn on_off(on: bool) -> &'static str {
 
 /// A tile's value in words and its live control (`None`: the tile only goes to its home).
 fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) -> (String, Option<AnyElement>) {
-    use crate::settings_view::{glass_preset_name, glass_preset_select, launch_window_choices, launch_window_control, run_mode_words_now, sw, update_channel_control, update_channels};
+    use crate::settings_view::{glass_preset_name, glass_preset_select, launch_window_choices, launch_window_control, run_mode_words_now, sw};
     match id {
         "preset:run_mode" => (run_mode_words_now(s, cx).unwrap_or_default().to_string(), None),
         "preset:glass" => (glass_preset_name(crate::glass_preset::of(s)).to_string(), Some(glass_preset_select(p, s))),
-        "beta_updates" => (update_channels().into_iter().find(|(c, _)| *c == s.beta_updates).map(|(_, l)| l).unwrap_or_default(), Some(update_channel_control(p, s))),
         "menu_show_all" => (on_off(s.menu_show_all).to_string(), Some(sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v))),
         "launch_in_new_window" => (launch_window_choices().into_iter().find(|(c, _)| *c == s.launch_in_new_window).map(|(_, l)| l).unwrap_or_default(), Some(launch_window_control(p, s))),
         "desktop_live_wallpaper" => match crate::desktop_page::switch_of(s, id) {
@@ -517,7 +515,7 @@ mod tests {
             assert_eq!(Some(sub), crate::settings_reset::sub_of_field(t.id), "{}: the tile goes to another page than its home", t.id);
             assert!(t.title.is_some() || crate::settings_view::row_of_id(t.id).is_some_and(|r| r.1.is_some()), "{}: no title", t.id);
         }
-        assert_eq!(MOST_ASKED.len(), 12);
+        assert_eq!(MOST_ASKED.len(), 11);
         for (id, ..) in FEATURES.iter().filter(|f| !f.0.starts_with("org:")) {
             let place = place_of(id).unwrap_or_else(|| panic!("{id} is no setting"));
             assert_ne!(place.role, Role::Bookkeeping, "{id}");

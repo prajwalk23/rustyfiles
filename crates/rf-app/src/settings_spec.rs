@@ -286,6 +286,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("windows_file_explorer_theme", Some(AppearanceWindow), Top),
     p("explorer_metrics", Some(AppearanceWindow), Child),
     p("compact_menus", Some(AppearanceWindow), Child),
+    p("medium_menus", Some(AppearanceWindow), Child),
     p("commandbar_over_list", Some(AppearanceWindow), Child),
     p("animations", Some(AppearanceWindow), Top),
     p("selection_fade_ms", Some(AppearanceWindow), Top),
@@ -391,6 +392,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_thin_when_idle", Some(DockLook), Child),
     p("dock_animation_speed", Some(DockLook), Top),
     p("dock_start_logo_round", Some(DockStart), Top),
+    p("dock_task_view", Some(DockStart), Top),
     p("dock_leave_digits", Some(DockStart), Top),
     p("dock_start_main_only", Some(Dock), Child),
     p("dock_autohide", Some(Dock), Top),
@@ -815,7 +817,6 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("binary_prefixes", Some(Language), Top),
     // 1.11 Updates
     p("auto_update", Some(Updates), Top),
-    p("beta_updates", Some(Updates), Top),
     p("show_whats_new", Some(Updates), Top),
     p("dismissed_update", Some(Updates), Top),
     // 1.11 Performance
@@ -1288,7 +1289,8 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("animations", "Animasyonlar", Shown::Name),
     ("folder_animations", "Klasör geçişleri", Shown::Name),
     ("folder_animations_on_tabs", "Sekme değiştirirken de geçiş oynat", Shown::Switch),
-    ("compact_menus", "Kompakt menüler", Shown::Switch),
+    ("compact_menus", "Menü boyutu", Shown::Name),
+    ("medium_menus", "Menü boyutu", Shown::Name),
     ("compact_window", "Kompakt pencere", Shown::Switch),
     ("explorer_metrics", "Dosya Gezgini'nin boyutları ve aralıkları", Shown::Switch),
     ("scrollbar_always", "Kaydırma çubuğu hep görünsün", Shown::Switch),

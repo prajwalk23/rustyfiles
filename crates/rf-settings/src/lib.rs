@@ -645,85 +645,6 @@ pub enum ClickPref {
     Always,
 }
 
-/// Which releases the updater takes (Settings, About, "Update channel"): Stable takes full releases only, Canary also takes
-/// the betas published before a release, Nightly also takes the daily builds from main when they exist. Backwards-compatible
-/// with the old beta switch: `false` loads as Stable and `true` as Canary, and those two save back as booleans so older
-/// builds keep reading the file unchanged; only Nightly saves as a word.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UpdateChannel {
-    #[default]
-    Stable,
-    Canary,
-    Nightly,
-}
-
-impl UpdateChannel {
-    /// Whether a release version belongs to this channel: Stable is a full release, Canary adds the betas, Nightly adds
-    /// everything, the nightly builds included. A pre-release that is neither beta nor nightly (an alpha, say) is Nightly's
-    /// alone, so a new kind of test build never reaches Canary by surprise. Pure.
-    pub fn accepts(self, version: &str) -> bool {
-        let v = version.trim().trim_start_matches('v').split('+').next().unwrap_or("");
-        let Some((_, pre)) = v.split_once('-') else { return true };
-        match self {
-            Self::Stable => false,
-            Self::Canary => pre.starts_with("beta"),
-            Self::Nightly => true,
-        }
-    }
-
-    /// The channel a copy effectively follows: a copy that IS a beta or a nightly build follows at least its own channel
-    /// whatever the setting says, or whoever installed one by hand would stay on it with no way on until a release newer
-    /// than it. Pure.
-    pub fn effective(self, this_version: &str) -> Self {
-        let v = this_version.trim().trim_start_matches('v').split('+').next().unwrap_or("");
-        let own = match v.split_once('-') {
-            None => Self::Stable,
-            Some((_, pre)) if pre.starts_with("beta") => Self::Canary,
-            Some(_) => Self::Nightly,
-        };
-        // Stable < Canary < Nightly by declaration order of the match below, not by discriminant tricks
-        match (self, own) {
-            (Self::Nightly, _) | (_, Self::Nightly) => Self::Nightly,
-            (Self::Canary, _) | (_, Self::Canary) => Self::Canary,
-            _ => Self::Stable,
-        }
-    }
-}
-
-impl Serialize for UpdateChannel {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Stable => serializer.serialize_bool(false),
-            Self::Canary => serializer.serialize_bool(true),
-            Self::Nightly => serializer.serialize_str("nightly"),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for UpdateChannel {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = UpdateChannel;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a boolean or one of \"stable\", \"canary\", \"nightly\"")
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(if v { UpdateChannel::Canary } else { UpdateChannel::Stable })
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "stable" | "public" | "false" => Ok(UpdateChannel::Stable),
-                    "canary" | "beta" | "tester" | "true" => Ok(UpdateChannel::Canary),
-                    "nightly" | "dev" | "development" => Ok(UpdateChannel::Nightly),
-                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
-                }
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
 /// Settings › Files & folders › "Windows' icons while pictures load": which items show Windows' icon for their type (a folder's, a
 /// file type's, a custom one) until their own picture comes, and in the preview pane when they have none (issue 695).
 ///
@@ -1490,11 +1411,6 @@ pub struct Settings {
     pub sound_long_ops: bool,
     /// Updates (GitHub Releases) are looked for and downloaded in the background.
     pub auto_update: bool,
-    /// Which releases the updater takes: Stable by default, so a copy never moves to a test build by itself. A copy that IS a
-    /// beta or a nightly build follows at least its own channel whatever this says (`UpdateChannel::effective`). Stored under
-    /// the old switch's key, which the channel reads and, for Stable and Canary, writes back as the same boolean.
-    #[serde(alias = "update_channel")]
-    pub beta_updates: UpdateChannel,
     /// The downloaded update version the user put off with Later on its card (issue 2076): it waits for the Restart button
     /// instead of being applied by itself at the next start. A newer version is offered again.
     pub dismissed_update: Option<String>,
@@ -1719,6 +1635,9 @@ pub struct Settings {
     /// Menus at the size of Windows' own: rows 24 px apart (Windows' classic menu: 22), 12 px text, narrower (issue 693, 6489).
     /// Works on its own, including for the desktop context menu.
     pub compact_menus: bool,
+    /// Menus between the usual and the compact ones: rows 28 px apart (30 with the glass look), the text stays 14 px, for those
+    /// who find the compact ones too small. `compact_menus` wins when both are on.
+    pub medium_menus: bool,
     /// With the Windows File Explorer look, the command bar stands over the list only, as without that look, instead of across the
     /// window over the sidebar too (issue 693).
     pub commandbar_over_list: bool,
@@ -2449,6 +2368,8 @@ pub struct Settings {
     pub dock_start_main_only: bool,
     /// The Start logo's four outer corners clearly rounded, as the newer Windows logos have, instead of barely (off).
     pub dock_start_logo_round: bool,
+    /// A Task View button beside the Dock's Start button, as Windows' taskbar has one (off).
+    pub dock_task_view: bool,
     /// Published calendar addresses (iCal: Google Calendar's "secret address in iCal format", Outlook's or Apple's published link),
     /// one per line, each with the calendar's colour after it if the user wants (`https://… #30D158`): their events are shown together
     /// in the Dock's calendar, read-only (empty: none, and nothing is fetched). Secrets: never logged.
@@ -3038,7 +2959,6 @@ impl Default for Settings {
             notify_long_ops: true,
             sound_long_ops: false,
             auto_update: true,
-            beta_updates: UpdateChannel::Stable,
             dismissed_update: None,
             show_whats_new: true,
             whats_new_seen: String::new(),
@@ -3133,6 +3053,7 @@ impl Default for Settings {
             compact_window: false,
             explorer_metrics: false,
             compact_menus: false,
+            medium_menus: false,
             commandbar_over_list: false,
             commandbar_on_home: false,
             commandbar_on_home_explorer_look: true,
@@ -3424,6 +3345,7 @@ impl Default for Settings {
             dock_autohide_slide: true,
             dock_start_main_only: false,
             dock_start_logo_round: false,
+            dock_task_view: false,
             dock_calendar_url: String::new(),
             dock_reveal_delay: 0,
             dock_opaque: false,
@@ -3607,6 +3529,7 @@ pub static WINDOWS_PLACEHOLDER_ICONS: AtomicU8 = AtomicU8::new(0);
 pub static SOLID_CLEARTYPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static EXPLORER_METRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static COMPACT_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static MEDIUM_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Which date the heatmap uses (0: latest of modified/created, 1: modified only), cheaper than the settings struct (issue 6503).
 pub static HEATMAP_DATE: AtomicU8 = AtomicU8::new(0);
 
@@ -3704,9 +3627,14 @@ pub fn list_text_px(window: &Window) -> Pixels {
     if explorer_metrics() { px(12.) } else { px(f32::from(window.rem_size()) * 0.875) }
 }
 
-/// Settings › "Compact menus": read by the menus' measures, where there is no `App` at hand.
+/// Settings › "Menu size" at Compact: read by the menus' measures, where there is no `App` at hand.
 pub fn compact_menus() -> bool {
     COMPACT_MENUS.load(Ordering::Relaxed)
+}
+
+/// "Menu size" at Medium, read as [`compact_menus`] is.
+pub fn medium_menus() -> bool {
+    MEDIUM_MENUS.load(Ordering::Relaxed)
 }
 
 /// Settings › Appearance › "Text size" as the base size (rem) of a window: the popup menus and lists open windows of their own, which
@@ -4017,17 +3945,11 @@ impl Settings {
         Self::load_followed_with(false).map(|(s, _)| s)
     }
 
-    /// Only `dismissed_update` and the update channel, for the first thing `main` does (`installer::startup`): it needs those two, and
-    /// reading them through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
-    pub fn update_choices_only() -> (Option<String>, UpdateChannel) {
+    /// Only `dismissed_update`, for the first thing `main` does (`installer::startup`): reading it through
+    /// [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
+    pub fn dismissed_update_only() -> Option<String> {
         let read = || -> Option<toml::Table> { toml::from_str(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}')).ok() };
-        Self::update_choices(&read().unwrap_or_default())
-    }
-
-    /// The two in the settings file's table, under either name the channel has had.
-    pub fn update_choices(table: &toml::Table) -> (Option<String>, UpdateChannel) {
-        let channel = table.get("beta_updates").or_else(|| table.get("update_channel")).and_then(|v| v.clone().try_into().ok());
-        (table.get("dismissed_update").and_then(|v| v.as_str()).map(str::to_string), channel.unwrap_or_default())
+        read()?.get("dismissed_update")?.as_str().map(str::to_string)
     }
 
     /// [`Settings::load_readonly`] and the file as it was read (in the table form a save produces, before the migration): for a process

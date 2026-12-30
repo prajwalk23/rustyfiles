@@ -27,7 +27,7 @@ python scripts/i18n_check.py                            # locale files against _
 In a fork with an `upstream` remote for `gelenmedya/rustyfiles`, `git fetch upstream main` does the fetch that AGENTS.md
 asks for.
 
-CI (on pull requests and by hand, not on pushes to `main`) runs two jobs in this fork, both on Windows x64:
+CI (by hand only, not on pull requests or pushes) runs two jobs in this fork, both on Windows x64:
 `cargo test --workspace` and a release build of `rf-app` and `rf-dialog`. There is no ARM64 build (which AGENTS.md still
 lists), no Linux check and no `cargo-deny` run.
 

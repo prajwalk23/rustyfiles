@@ -88,7 +88,7 @@ enum Switch {
 use rf_win::sysstatus::toggles::{self, PowerMode};
 use rf_win::sysstatus::wifi::{self, Listing, WifiSnapshot};
 
-use super::cc_model::{self, Area, Detail, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
+use super::cc_model::{self, Area, Detail, Item, Order, Plan, Quick, QuickState, Row, Section, Shown, Size, Swap, Tile, Unfold, Words};
 use super::icons::{self, IconCache};
 use super::look::{Env, Palette};
 use super::sysstate::{self, SysState};
@@ -180,11 +180,12 @@ const JOIN_WAIT: Duration = Duration::from_secs(16);
 /// How long a Bluetooth device's row says "connecting" or "disconnecting" after its sound was asked to.
 const BT_WAIT: Duration = Duration::from_secs(8);
 
-/// What a click on a tile does: opens its detail in the panel, or a page of Windows.
+/// What a click on a tile does: opens its detail in the panel, or a page of Windows, or presses a quick button made a tile.
 #[derive(Clone, Copy)]
 enum TileAct {
     Detail(Detail),
     Page(&'static str),
+    Quick(Quick),
 }
 
 /// What a click on a row of a detail does.
@@ -222,6 +223,8 @@ struct Switches {
     night: Option<bool>,
     airplane: Option<bool>,
     hotspot: Option<bool>,
+    /// The devices on the hotspot (its tile says how many).
+    clients: u32,
     focus: bool,
 }
 
@@ -229,15 +232,22 @@ impl Switches {
     /// Read from Windows (blocks a moment: a worker thread, never the interface's).
     fn read() -> Switches {
         use rf_win::sysstatus::{airplane, hotspot, nightlight};
-        Switches { night: nightlight::is_on(), airplane: airplane::is_on(), hotspot: hotspot::is_on(), focus: !rf_win::toasts::mute::banners_enabled() }
+        let shared = hotspot::state();
+        Switches {
+            night: nightlight::is_on(),
+            airplane: airplane::is_on(),
+            hotspot: shared.map(|(on, _)| on),
+            clients: shared.map_or(0, |(_, n)| n),
+            focus: !rf_win::toasts::mute::banners_enabled(),
+        }
     }
 
     fn of(s: &QuickState) -> Switches {
-        Switches { night: s.night, airplane: s.airplane, hotspot: s.hotspot, focus: s.focus }
+        Switches { night: s.night, airplane: s.airplane, hotspot: s.hotspot, clients: s.hotspot_clients, focus: s.focus }
     }
 
     /// `fresh` with the switch of `q` as it is in `self`: a reading taken while that switch's press is still being written does
-    /// not take the pressed state back.
+    /// not take the pressed state back. (The number of devices on the hotspot is always the fresh one.)
     fn keeping(self, q: Quick, fresh: Switches) -> Switches {
         match q {
             Quick::NightLight => Switches { night: self.night, ..fresh },
@@ -268,6 +278,37 @@ struct Ghost;
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+/// An item being dragged to another place in the panel's edit mode.
+#[derive(Clone)]
+struct EditDrag(Item);
+
+/// An item's grip being dragged in the edit mode: its size follows the pointer (`cc_model::resized_by`).
+#[derive(Clone)]
+struct ResizeDrag(Item);
+
+/// A resize under way: the item, its size when the drag began, where the pointer was then, and the size it is shown at now (the
+/// panel is laid out with it at each step; it is kept when the button is let go).
+#[derive(Clone, Copy)]
+struct Resize {
+    item: Item,
+    from: Size,
+    origin: Point<Pixels>,
+    to: Size,
+}
+
+/// What follows the pointer while an item is dragged: its name on a small pill.
+struct EditGhost {
+    name: SharedString,
+    fill: Hsla,
+    text: Hsla,
+}
+
+impl Render for EditGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().px(px(10.)).py(px(4.)).rounded_full().bg(self.fill).text_color(self.text).text_xs().font_weight(FontWeight::SEMIBOLD).child(self.name.clone())
     }
 }
 
@@ -366,6 +407,17 @@ pub struct CcView {
     icons: RefCell<IconCache>,
     /// The height last given to the window (logical px).
     reported: f32,
+    /// The panel's edit mode (the button with the sliders): every part, hidden ones too, can be dragged to another place, made
+    /// larger or smaller, hidden and shown again; nothing is pressed through them meanwhile.
+    editing: bool,
+    /// The edit mode's resize under way, if one is: the panel is laid out with its size until the button is let go.
+    resizing: Option<Resize>,
+    /// The panel's content scrolls when it is taller than the room it has (`cc_model::height_at` against the window's height): many
+    /// large cards, a short screen.
+    scroll: ScrollHandle,
+    /// The tallest the panel is made (logical px): a share of its screen's height ([`max_height`]), so that a panel with many large
+    /// parts scrolls instead of running under the dock or off the top. Set from the window's display at each frame.
+    max_h: Cell<f32>,
     _subs: Vec<Subscription2>,
 }
 
@@ -463,6 +515,10 @@ impl CcView {
             mixer_drag: Vec::new(),
             icons: RefCell::new(IconCache::default()),
             reported: 0.0,
+            editing: false,
+            resizing: None,
+            scroll: ScrollHandle::new(),
+            max_h: Cell::new(f32::INFINITY),
             _subs: subs,
         }
     }
@@ -488,15 +544,21 @@ impl CcView {
 
     // ------------------------------------------------------------------ what is shown
 
+    /// A part is left out: the machine lacks it (the developer's switch), or the user hid it, which the edit mode shows anyway (dimmed,
+    /// to be shown again).
+    fn gone(&self, part: &str, cx: &App) -> bool {
+        without(part) || (!self.editing && hidden(part, cx))
+    }
+
     /// The tiles this machine gets now (`cc_model::tiles`).
     fn tiles_now(&self, cx: &App) -> Vec<Tile> {
-        let net = sysstate::network(cx).filter(|_| !hidden("network", cx));
-        let wifi = self.wifi.as_ref().filter(|_| !hidden("wifi", cx));
-        let bt = self.bluetooth.as_ref().filter(|_| !hidden("bluetooth", cx));
-        let mut tiles = cc_model::tiles(net.as_ref(), wifi, bt, self.battery.as_ref().filter(|_| !hidden("battery", cx)));
+        let net = sysstate::network(cx).filter(|_| !self.gone("network", cx));
+        let wifi = self.wifi.as_ref().filter(|_| !self.gone("wifi", cx));
+        let bt = self.bluetooth.as_ref().filter(|_| !self.gone("bluetooth", cx));
+        let mut tiles = cc_model::tiles(net.as_ref(), wifi, bt, self.battery.as_ref().filter(|_| !self.gone("battery", cx)));
         // a PC with a wired card always has the network tile: its button turns the card on and off, also while the PC is on Wi-Fi or
         // the card is off (when it would have no tile of its own)
-        if !self.wired.is_empty() && !hidden("network", cx) && !tiles.contains(&Tile::Network) {
+        if !self.wired.is_empty() && !self.gone("network", cx) && !tiles.contains(&Tile::Network) {
             let at = tiles.iter().position(|t| *t == Tile::Battery).unwrap_or(tiles.len());
             tiles.insert(at, Tile::Network);
         }
@@ -552,8 +614,8 @@ impl CcView {
 
     /// The sides of the sound card that are there and shown: the speaker (0), the microphone (1).
     fn sound_sides(&self, cx: &App) -> Vec<usize> {
-        let speaker = sysstate::audio(cx).is_some_and(|a| a.available) && !hidden("sound", cx);
-        let mic = self.mic.as_ref().is_some_and(|m| m.available) && !hidden("mic", cx);
+        let speaker = sysstate::audio(cx).is_some_and(|a| a.available) && !self.gone("sound", cx);
+        let mic = self.mic.as_ref().is_some_and(|m| m.available) && !self.gone("mic", cx);
         [speaker.then_some(0), mic.then_some(1)].into_iter().flatten().collect()
     }
 
@@ -574,6 +636,7 @@ impl CcView {
             night: s.night,
             airplane: s.airplane,
             hotspot: s.hotspot,
+            hotspot_clients: s.clients,
             focus: s.focus,
         }
     }
@@ -583,17 +646,80 @@ impl CcView {
         self.switches = self.quick_busy.iter().fold(fresh, |s, q| self.switches.keeping(*q, s));
     }
 
-    /// The quick buttons the row shows now (`cc_model::quick_buttons`).
+    /// The quick buttons there are now (`cc_model::quick_buttons`), hidden ones too in the edit mode.
     fn quick_now(&self, cx: &App) -> Vec<Quick> {
-        cc_model::quick_buttons(&|key| hidden(key, cx), &self.quick_state())
+        cc_model::quick_buttons(&|key| self.gone(key, cx), &self.quick_state())
+    }
+
+    /// The user hid this item (Settings > Dock, or the edit mode's eye); a quick button also with the whole row, the sound card
+    /// with both its sides.
+    fn hidden_item(&self, item: Item, cx: &App) -> bool {
+        match item {
+            Item::Quick(q) => hidden(q.key(), cx) || hidden("quick", cx),
+            Item::Sound => hidden("sound", cx) && hidden("mic", cx),
+            other => hidden(other.key(), cx),
+        }
+    }
+
+    /// The order and the sizes the user gave the panel's parts (`dock_cc_layout`), every part once.
+    fn arranged_saved(&self, cx: &App) -> Vec<(Item, Size)> {
+        let saved = cx.try_global::<crate::settings::Settings>().map(|s| s.dock_cc_layout.clone()).unwrap_or_default();
+        cc_model::arrangement(&saved, &self.tiles_now(cx))
+    }
+
+    /// [`arranged_saved`](Self::arranged_saved), with the size a grip is being dragged to: what the panel is laid out with.
+    fn arranged(&self, cx: &App) -> Vec<(Item, Size)> {
+        let list = self.arranged_saved(cx);
+        match self.resizing {
+            Some(r) => cc_model::with_size(&list, r.item, r.to),
+            None => list,
+        }
+    }
+
+    /// The panel laid out from the arrangement and what is there now (`cc_model::plan`). In the edit mode the media card and the line
+    /// about the microphone and the camera are there with nothing to show too (as places to arrange), and hidden parts are there.
+    fn plan_now(&self, cx: &App) -> Plan {
+        let tiles = self.tiles_now(cx);
+        let quick = self.quick_now(cx);
+        let sides = self.sound_sides(cx);
+        let displays = if self.gone("brightness", cx) { 0 } else { self.brightness.iter().filter(|b| b.available).count() };
+        let playing = self.media.as_ref().is_some_and(|m| m.session.is_some());
+        let there = |i: Item| match i {
+            Item::InUse => !self.gone("inuse", cx) && (self.editing || self.in_use.any()),
+            Item::Tile(t) => tiles.contains(&t),
+            Item::Quick(q) => quick.contains(&q),
+            Item::Media => !self.gone("media", cx) && (self.editing || playing),
+            Item::Sound => !sides.is_empty(),
+            Item::Brightness => displays > 0,
+        };
+        let more = |i: Item| match i {
+            Item::Media => true,
+            Item::Sound => sides.len() > 1,
+            Item::Brightness => displays > 1,
+            _ => false,
+        };
+        cc_model::plan(&self.arranged(cx), &there, &more, displays)
     }
 
     fn shown_now(&self, cx: &App) -> Shown {
+        self.shown_with(&self.plan_now(cx), cx)
+    }
+
+    fn shown_with(&self, plan: &Plan, cx: &App) -> Shown {
         let net = sysstate::network(cx);
         let audio = sysstate::audio(cx);
         let tiles = self.tiles_now(cx).len();
         let (wifi, bt) = (self.wifi_now(), self.bt_now());
+        // (a tile's list opens under the run of tiles it stands in; one whose tile is in no run is not laid out)
+        let detail_run = match self.detail_now() {
+            Some(Detail::Wifi) => plan.run_of(Item::Tile(Tile::Wifi)),
+            Some(Detail::Bluetooth) => plan.run_of(Item::Tile(Tile::Bluetooth)),
+            Some(Detail::Network) => plan.run_of(Item::Tile(Tile::Network)),
+            _ => Some(0),
+        };
         Shown {
+            order: Some(Order::of(&plan.sections)),
+            detail_run: detail_run.unwrap_or(usize::MAX),
             in_use: self.in_use.any() && !hidden("inuse", cx),
             tiles,
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
@@ -661,9 +787,17 @@ impl CcView {
         Some(b)
     }
 
-    /// Give the host one destination, even when a snapshot arrives halfway through the motion.
+    /// Give the host one destination, even when a snapshot arrives halfway through the motion. Never more than the panel's limit
+    /// (`max_h`): what does not fit then scrolls.
     pub fn height(&self, cx: &App) -> f32 {
-        self.unfold.host_height(&self.shown_now(cx), super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
+        self.unfold.host_height(&self.shown_now(cx), super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms()).min(self.max_h.get())
+    }
+
+    /// Takes the panel's limit from the screen the window is on ([`max_height`]).
+    fn follow_screen(&self, window: &Window, cx: &App) {
+        if let Some(d) = window.display(cx) {
+            self.max_h.set(max_height(f32::from(d.bounds().size.height)));
+        }
     }
 
     /// Tells the panel when what is shown wants another height.
@@ -686,6 +820,10 @@ impl CcView {
         self.closing = false;
         self.windows_shell = rf_win::shell_switch::explorer_is_shell();
         self.anim = Some((Instant::now(), true));
+        // (each opening is the panel itself: the edit mode ends with the panel, and starts at its top)
+        self.editing = false;
+        self.follow_screen(_window, cx);
+        self.scroll.set_offset(point(px(0.), px(0.)));
         self.detail = None;
         self.unfold = Unfold::folded();
         self._unfold = None;
@@ -1311,8 +1449,8 @@ impl CcView {
         }
     }
 
-    /// The button with the sliders: Settings > Dock, where the panel's parts are shown and hidden. The panel goes.
-    fn open_edit(&mut self, cx: &mut Context<Self>) {
+    /// Settings > Dock, where the panel's parts are shown and hidden too (the edit mode's gear). The panel goes.
+    fn open_edit_settings(&mut self, cx: &mut Context<Self>) {
         if !self.shown || self.closing {
             return;
         }
@@ -1320,6 +1458,123 @@ impl CcView {
         // The card that chooses what this panel shows stands on the right island page (issue 3067). The general Dock page does not hold it.
         super::actions::run_rustyfiles(vec!["--settings=dock/tray".to_string()]);
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
+    }
+
+    /// The button with the sliders: the panel's edit mode, in and out. A list that is out folds away at once (its owner may be moved).
+    fn toggle_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        self.editing = !self.editing;
+        self.resizing = None;
+        self.detail = None;
+        self.unfold = Unfold::folded();
+        self._unfold = None;
+        self.refit(cx);
+        cx.notify();
+    }
+
+    /// Keeps the edit mode's new arrangement (`dock_cc_layout`) and lays the panel out again.
+    fn save_arrangement(&mut self, list: Vec<(Item, Size)>, cx: &mut Context<Self>) {
+        let saved = cc_model::saved_form(&list);
+        crate::settings::update(cx, move |s| s.dock_cc_layout = saved);
+        self.refit(cx);
+        cx.notify();
+    }
+
+    /// An item was dropped: onto another item it takes that one's place; onto the bottom row (a round quick button there, or past
+    /// the last one) a quick button goes there as a round button, and a round one dropped in the grid becomes one cell of it
+    /// (`cc_model::dropped`).
+    fn edit_drop(&mut self, item: Item, onto: Option<Item>, on_bottom_row: bool, cx: &mut Context<Self>) {
+        if onto == Some(item) {
+            return;
+        }
+        let before = self.arranged_saved(cx);
+        let list = cc_model::dropped(&before, item, onto, on_bottom_row);
+        if list != before {
+            self.save_arrangement(list, cx);
+        }
+    }
+
+    /// A round quick button pressed in the edit mode: its next size, a tile (`cc_model::resized`).
+    fn edit_resize(&mut self, item: Item, cx: &mut Context<Self>) {
+        let list = cc_model::resized(&self.arranged_saved(cx), item);
+        self.save_arrangement(list, cx);
+    }
+
+    /// An item's grip moved while dragged: the size it is at follows the pointer, snapping to the item's sizes
+    /// (`cc_model::resized_by`), and the panel is laid out again with it at once.
+    fn resize_move(&mut self, item: Item, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            return;
+        }
+        // (on the screen, not in the window: a card made tall makes the panel taller, and its window grows upwards, under the
+        // pointer, so in the window's own coordinates the pointer seemed to go back down by as much and the card's size flipped back
+        // and forth and ended where it began)
+        let at = at + window.bounds().origin;
+        let r = match self.resizing {
+            Some(r) if r.item == item => r,
+            _ => {
+                let from = self.arranged_saved(cx).iter().find(|(i, _)| *i == item).map_or(item.default_size(), |(_, s)| *s);
+                Resize { item, from, origin: at, to: from }
+            }
+        };
+        let row = (f32::from(window.viewport_size().width) - 2.0 * cc_model::PAD).max(1.0);
+        let to = cc_model::resized_by(item, r.from, f32::from(at.x - r.origin.x), f32::from(at.y - r.origin.y), row);
+        let changed = self.resizing.is_none_or(|old| old.to != to);
+        self.resizing = Some(Resize { to, ..r });
+        if changed {
+            self.refit(cx);
+            cx.notify();
+        }
+    }
+
+    /// The button let go after a grip's drag: the size it was left at is kept (`dock_cc_layout`).
+    fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.resizing.take() else { return };
+        if r.to != r.from {
+            let list = cc_model::with_size(&self.arranged_saved(cx), r.item, r.to);
+            self.save_arrangement(list, cx);
+        } else {
+            self.refit(cx);
+            cx.notify();
+        }
+    }
+
+    /// An item's eye: hides it or shows it again (`dock_cc_hidden`, the same list as Settings > Dock). The sound card is both its
+    /// sides; a quick button shown again while the whole row was hidden brings the row back with it alone.
+    fn edit_hide(&mut self, item: Item, cx: &mut Context<Self>) {
+        let hide = !self.hidden_item(item, cx);
+        let row_hidden = hidden("quick", cx);
+        crate::settings::update(cx, move |s| {
+            let mut list = s.dock_cc_hidden.clone();
+            let keys: Vec<&str> = match item {
+                Item::Sound => vec!["sound", "mic"],
+                other => vec![other.key()],
+            };
+            for k in keys {
+                list = cc_model::with_hidden(&list, k, hide);
+            }
+            if let Item::Quick(shown) = item
+                && !hide
+                && row_hidden
+            {
+                list = cc_model::with_hidden(&list, "quick", false);
+                for q in Quick::ALL.into_iter().filter(|q| *q != shown) {
+                    list = cc_model::with_hidden(&list, q.key(), true);
+                }
+            }
+            s.dock_cc_hidden = list;
+        });
+        self.refit(cx);
+        cx.notify();
+    }
+
+    /// The edit mode's reset: the panel's own order, every part at its usual size (what is hidden stays hidden).
+    fn edit_reset(&mut self, cx: &mut Context<Self>) {
+        crate::settings::update(cx, |s| s.dock_cc_layout.clear());
+        self.refit(cx);
+        cx.notify();
     }
 
     /// A press on the round button of a side of the sound card. The side that has the slider: its button mutes it. The other: it
@@ -1336,6 +1591,15 @@ impl CcView {
             }
             self.refit(cx);
             return cx.notify();
+        }
+        self.toggle_mute(side, cx);
+    }
+
+    /// Mutes the side of the sound card (0 the speaker, 1 the microphone), or takes its mute off: what the round button of the side
+    /// that has the slider does, and each row's round button of the tall card.
+    fn toggle_mute(&mut self, side: usize, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
         }
         // (the state a click flips is the one the previous click asked for while Windows has not answered yet: `mute_target`)
         if side == 0 {
@@ -1506,6 +1770,10 @@ impl CcView {
 
     /// The wheel turned over a slider: one part of it per notch, up raises (issue 216), as the arrow keys do.
     fn slider_wheel(&mut self, which: usize, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        // (in the edit mode the wheel scrolls the panel: a slider under a part's frame changes nothing)
+        if self.editing {
+            return;
+        }
         let lines = match ev.delta {
             ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
             ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
@@ -1657,17 +1925,89 @@ impl CcView {
             .on_click(cx.listener(move |this, _, _, cx| match act {
                 TileAct::Detail(d) => this.toggle_detail(d, cx),
                 TileAct::Page(uri) => this.open_settings(uri, cx),
+                TileAct::Quick(q) => this.press_quick(q, cx),
             }))
+            .when_some(if let TileAct::Quick(q) = act { Some(q) } else { None }, |d, q| {
+                d.on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.quick_page(q, cx)))
+            })
             .into_any_element()
     }
 
-    fn render_tiles(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// A run of tiles (`cc_model::Plan::runs`): its rows of the grid's four cells, each tile as many cells wide as it takes (a row
+    /// may end with empty cells), each in the edit mode's chrome while that is on.
+    fn render_run(&self, rows: &[Row], panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let room = (panel_width - 2.0 * cc_model::PAD).max(0.0);
+        let cell = (room - f32::from(cc_model::CELLS - 1) * cc_model::GAP) / f32::from(cc_model::CELLS);
+        rows.iter()
+            .map(|Row(items)| {
+                let mut row = h_flex().flex_shrink_0().gap(px(cc_model::GAP));
+                for &(item, cells) in items {
+                    let width = f32::from(cells) * cell + f32::from(cells.saturating_sub(1)) * cc_model::GAP;
+                    let tile = self.tile_for(item, cells, look, words, cx);
+                    row = row.child(self.editable(item, tile, Some(width), look, cx));
+                }
+                row.into_any_element()
+            })
+            .collect()
+    }
+
+    /// The tile of an item `cells` cells wide: a connectivity tile, or a quick button put in the grid (one cell: its round button
+    /// alone, lit while on, its name under the pointer; wider: its name and what it is at beside it). A click presses it, a right click
+    /// opens its page.
+    fn tile_for(&self, item: Item, cells: u8, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+        match item {
+            Item::Tile(t) => self.connectivity_tile(t, look, words, cx),
+            Item::Quick(q) if cells <= 1 => {
+                let state = self.quick_state();
+                let (pressed, ring) = (look.pal.pressed_fill().hsla(), look.accent);
+                let focus = self.stop("cc-qcell", q as usize, cx);
+                let tip = q.tip(&state, words);
+                div()
+                    .id(("cc-qcell", q as usize))
+                    .w_full()
+                    .h(px(cc_model::TILE_H))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(CARD_R))
+                    .border_2()
+                    .border_color(transparent_black())
+                    .bg(look.pal.field_fill().hsla())
+                    .cursor_pointer()
+                    .track_focus(&focus)
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.bg(pressed))
+                    .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+                    .child(self.round_button(("cc-qcell-b", q as usize), q.icon(&state), 40.0, q.lit(&state), look, (None, None)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.quick_page(q, cx)))
+                    .into_any_element()
+            }
+            Item::Quick(q) => {
+                let state = self.quick_state();
+                let text = cc_model::TileText { title: q.name(words).to_string(), subtitle: cc_model::quick_subtitle(q, &state, words), active: q.lit(&state) };
+                let id: &'static str = match q {
+                    Quick::Dark => "cc-qt-dark",
+                    Quick::Awake => "cc-qt-awake",
+                    Quick::Power => "cc-qt-power",
+                    Quick::NightLight => "cc-qt-night",
+                    Quick::Focus => "cc-qt-focus",
+                    Quick::Airplane => "cc-qt-airplane",
+                    Quick::Hotspot => "cc-qt-hotspot",
+                    Quick::Project => "cc-qt-project",
+                    Quick::Cast => "cc-qt-cast",
+                };
+                self.tile(id, q.icon(&state), text, None, look, TileAct::Quick(q), None, cx)
+            }
+            _ => div().into_any_element(),
+        }
+    }
+
+    fn connectivity_tile(&self, t: Tile, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
         let net = sysstate::network(cx);
-        let tiles = self.tiles_now(cx);
-        let mut items: Vec<AnyElement> = Vec::new();
-        for t in tiles {
+        {
             let act = cc_model::detail_of(t).map_or(TileAct::Page("ms-settings:powersleep"), TileAct::Detail);
-            items.push(match t {
+            match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
                     self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
@@ -1692,18 +2032,89 @@ impl CcView {
                     let b = self.battery.unwrap_or_default();
                     self.tile("cc-battery", cc_model::battery_icon(&b), cc_model::battery_text(&b, words), None, look, act, None, cx)
                 }
-            });
+            }
         }
-        // two to a row; a last one alone takes the row
-        let mut rows = Vec::new();
-        let mut it = items.into_iter();
-        while let Some(first) = it.next() {
-            rows.push(h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first).children(it.next()).into_any_element());
-        }
-        rows
     }
 
-    fn render_media(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// An item in the edit mode's chrome while that is on (else the item as it is): dimmed while hidden, a frame over it that takes
+    /// the pointer (nothing under it is pressed), dragged to another item's place, a grip that resizes it by dragging (where it has
+    /// more than one size; the user asked for a drag that snaps to the grid in place of a size button) and in its corner an eye
+    /// that hides it or shows it again. `width`: a tile's, the cells it takes of its row.
+    fn editable(&self, item: Item, child: AnyElement, width: Option<f32>, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let place = |d: Div| match width {
+            Some(w) => d.w(px(w)).flex_shrink_0(),
+            None => d.w_full().flex_shrink_0(),
+        };
+        if !self.editing {
+            return place(div()).child(child).into_any_element();
+        }
+        let words = Words::current();
+        let hidden = self.hidden_item(item, cx);
+        let (accent, on_accent) = (look.accent, look.on_accent);
+        let ghost_fill = look.accent;
+        let name: SharedString = item.name(words).into();
+        let key = item.key();
+        let corner = |id: &'static str, icon: L, tip: &'static str| {
+            div()
+                .id(SharedString::from(format!("{id}-{key}")))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(accent)
+                .cursor_pointer()
+                .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+                .child(Icon::new(icon).size(px(12.)).text_color(on_accent))
+        };
+        let buttons = h_flex()
+            .absolute()
+            .top(px(-6.))
+            .right(px(-6.))
+            .child(corner("cc-eye", if hidden { L::Eye } else { L::EyeOff }, if hidden { t!("Göster") } else { t!("Gizle") }).on_click(cx.listener(move |this, _, _, cx| this.edit_hide(item, cx))));
+        // The grip that resizes it, snapping to its sizes as it is dragged (`resize_move`): a tile's at its bottom right corner,
+        // dragged sideways; a card's on the middle of its top edge, dragged up and down (the panel stands on the dock, so a card's top
+        // is the edge that moves with the pointer).
+        let card = !matches!(item, Item::Tile(_) | Item::Quick(_));
+        let grip = (item.sizes().len() > 1).then(|| {
+            let g = div().id(SharedString::from(format!("cc-grip-{key}"))).absolute();
+            let g = if card { g.top(px(-7.)).left(relative(0.5)).ml(px(-17.)).w(px(34.)).h(px(14.)) } else { g.bottom(px(-6.)).right(px(-6.)).size(px(20.)) };
+            g.flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(accent)
+                .cursor(if card { CursorStyle::ResizeUpDown } else { CursorStyle::ResizeLeftRight })
+                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Boyutu değiştirmek için sürükleyin"), cx))
+                .child(Icon::new(if card { L::ArrowUpDown } else { L::ArrowLeftRight }).size(px(11.)).text_color(on_accent))
+                .on_drag(ResizeDrag(item), |_, _, _, cx| cx.new(|_| Ghost))
+        });
+        let frame = div()
+            .id(SharedString::from(format!("cc-edit-{key}")))
+            .absolute()
+            .inset_0()
+            .rounded(px(CARD_R))
+            .border_2()
+            .border_dashed()
+            .border_color(accent.opacity(0.7))
+            // (nothing under it is pressed, but the wheel still scrolls a panel taller than its room)
+            .block_mouse_except_scroll()
+            .cursor(CursorStyle::OpenHand)
+            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Sürükleyerek taşıyın"), cx))
+            .on_drag(EditDrag(item), move |_, _, _, cx| cx.new(|_| EditGhost { name: name.clone(), fill: ghost_fill, text: on_accent }))
+            .drag_over::<EditDrag>(move |s, _, _, _| s.bg(accent.opacity(0.25)).border_color(accent))
+            .on_drop(cx.listener(move |this, d: &EditDrag, _, cx| this.edit_drop(d.0, Some(item), false, cx)));
+        place(div().relative())
+            .child(div().opacity(if hidden { 0.35 } else { 1.0 }).child(child))
+            .child(frame)
+            .child(buttons)
+            .children(grip)
+            .into_any_element()
+    }
+
+    /// "Now playing". `tall`: the edit mode's large card, the artwork large beside the lines, the time under them, and the buttons
+    /// in a row of their own across the card.
+    fn render_media(&self, tall: bool, look: &Look, words: Words, cx: &mut Context<Self>) -> Option<AnyElement> {
         let media = self.media.as_ref()?;
         let s = media.session.as_ref()?;
         let (app, title, artist) = cc_model::media_lines(s, words);
@@ -1736,16 +2147,18 @@ impl CcView {
                 .bg(track)
                 .child(div().h_full().w(relative(t.fraction_at(now, s.playing).clamp(0.0, 1.0))).rounded_full().bg(fill))
         });
+        let art_size = if tall { 96.0 } else { 56.0 };
         let art = match &self.art {
-            Some((_, img)) => gpui::img(img.clone()).size(px(56.)).rounded(px(10.)).into_any_element(),
+            Some((_, img)) => gpui::img(img.clone()).size(px(art_size)).flex_shrink_0().rounded(px(10.)).into_any_element(),
             None => div()
-                .size(px(56.))
+                .size(px(art_size))
+                .flex_shrink_0()
                 .rounded(px(10.))
                 .bg(look.pal.placeholder_fill().hsla())
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(L::Music).size(px(24.)).text_color(secondary))
+                .child(Icon::new(L::Music).size(px(art_size * 0.42)).text_color(secondary))
                 .into_any_element(),
         };
         let button = |id: &'static str, icon: L, on: bool, t: Transport, tip: &'static str, cx: &mut Context<Self>| {
@@ -1768,6 +2181,42 @@ impl CcView {
                 .child(Icon::new(icon).size(icon::MD).text_color(c))
                 .when(on, |d| d.on_click(cx.listener(move |this, _, _, _| this.transport(t))))
         };
+        if tall {
+            let buttons = h_flex()
+                .justify_center()
+                .gap(px(18.))
+                .child(button("cc-prev", L::SkipBack, s.can_previous, Transport::Previous, t!("Önceki"), cx))
+                .child(button("cc-play", if s.playing { L::Pause } else { L::Play }, s.can_toggle, Transport::PlayPause, if s.playing { t!("Duraklat") } else { t!("Oynat") }, cx))
+                .child(button("cc-next", L::SkipForward, s.can_next, Transport::Next, t!("Sonraki"), cx));
+            return Some(
+                self.card(look)
+                    .relative()
+                    .h(px(cc_model::MEDIA_TALL_H))
+                    .flex()
+                    .flex_col()
+                    .p(px(cc_model::CARD_PAD))
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .items_center()
+                            .child(art)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(source)
+                                    .child(div().line_clamp(2).text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                                    .child(div().truncate().text_xs().text_color(secondary).child(artist))
+                                    .children(time.map(|t| div().text_xs().text_color(secondary).child(t))),
+                            ),
+                    )
+                    .child(buttons)
+                    .children(progress)
+                    .into_any_element(),
+            );
+        }
         Some(
             self.card(look)
                 .relative()
@@ -1915,6 +2364,7 @@ impl CcView {
 
     fn render_sound(
         &self,
+        tall: bool,
         panel_width: f32,
         look: &Look,
         words: Words,
@@ -1926,6 +2376,9 @@ impl CcView {
         let secondary = look.pal.text_secondary().hsla();
         let speaker = sysstate::audio(cx).unwrap_or_default();
         let mic = self.mic.clone().unwrap_or_default();
+        if tall && sides.len() > 1 {
+            return Some(self.render_sound_tall(&speaker, &mic, panel_width, look, words, cx));
+        }
         // The row: each side is its round button, and the one that has the slider has it after the button. The two change places
         // by their widths (`cc_model::Swap`); what does not fit in an item's width is cut off, so a slider is seen coming and going.
         // (the row ends with the chevron of the devices, and before it the mixer's button where there is a speaker)
@@ -1984,6 +2437,46 @@ impl CcView {
                 .child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).truncate().text_xs().text_color(secondary).child(name))
                 .into_any_element(),
         )
+    }
+
+    /// The tall sound card (the edit mode's large size, where there is a speaker and a microphone): a row for each, its round button
+    /// (mute), its slider, the mixer's button on the speaker's row and the chevron of its devices, and its device's name under it.
+    #[allow(clippy::too_many_arguments)]
+    fn render_sound_tall(&self, speaker: &audio::AudioSnapshot, mic: &audio::AudioSnapshot, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+        let secondary = look.pal.text_secondary().hsla();
+        let inner_width = cc_model::card_inner_width(panel_width);
+        let mut card = self.card(look).flex_shrink_0().h(px(cc_model::SOUND_TALL_H)).p(px(cc_model::CARD_PAD)).flex().flex_col();
+        for side in [0usize, 1] {
+            let (id, icon, tip, frac, which, name) = if side == 0 {
+                let tip = if speaker.muted { t!("Sesi aç") } else { t!("Sessize al") };
+                ("cc-mute", cc_model::volume_icon(audio::glyph(speaker)), tip, audio::volume_to_slider(self.vol_drag.unwrap_or(speaker.volume)), SL_VOLUME, cc_model::sound_device_text(speaker, words))
+            } else {
+                let tip = if mic.muted { t!("Mikrofonu aç") } else { t!("Mikrofonu kapat") };
+                let name = if mic.device.trim().is_empty() { t!("Mikrofon").to_string() } else { mic.device.clone() };
+                ("cc-mic-mute", if mic.muted { L::MicOff } else { L::Mic }, tip, audio::volume_to_slider(self.mic_drag.unwrap_or(mic.volume)), SL_MIC, name)
+            };
+            let detail = if side == 0 { Detail::Outputs } else { Detail::Inputs };
+            let ends = if side == 0 { 3.0 } else { 2.0 };
+            let slider_w = (inner_width - ends * cc_model::HEAD - (ends + 1.0) * cc_model::ROW_GAP).max(0.0);
+            let stop = self.stop(id, 0, cx);
+            let head = self.round_button(id, icon, cc_model::HEAD, false, look, (Some(&stop), Some(tip))).on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(side, cx)));
+            let list_stop = self.stop("cc-devices", side, cx);
+            let list_tip = if side == 0 { t!("Çıkış aygıtları") } else { t!("Giriş aygıtları") };
+            let chevron = self
+                .round_button(("cc-devices", side), if self.is_open(detail) { L::ChevronDown } else { L::ChevronUp }, cc_model::HEAD, false, look, (Some(&list_stop), Some(list_tip)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_detail(detail, cx)));
+            let mixer = (side == 0).then(|| {
+                let stop = self.stop("cc-mixer", 0, cx);
+                self.round_button("cc-mixer", L::AppWindow, cc_model::HEAD, self.is_open(Detail::Mixer), look, (Some(&stop), Some(t!("Uygulama sesleri"))))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_detail(Detail::Mixer, cx)))
+            });
+            let row = h_flex().h(px(cc_model::TALL_ROW_H)).gap(px(cc_model::ROW_GAP)).items_center().child(head).child(self.slider_of(which, frac, slider_w, look, cx)).children(mixer).child(chevron);
+            card = card
+                .when(side == 1, |d| d.child(div().h(px(cc_model::ROW_GAP))))
+                .child(row)
+                .child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).truncate().text_xs().text_color(secondary).child(name));
+        }
+        card.into_any_element()
     }
 
     /// The line at the top while a program uses the microphone or the camera: which, and who.
@@ -2423,28 +2916,70 @@ impl CcView {
     }
 
     /// The elements of one section (a detail's card is not one of them: `render_area`).
+    #[allow(clippy::too_many_arguments)]
     fn section(
         &self,
         s: Section,
+        plan: &Plan,
         panel_width: f32,
         look: &Look,
         words: Words,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        // (a card the edit mode shows with nothing in it now, as a place to arrange: its name where its content would be)
+        let card = |this: &Self, item: Item, el: Option<AnyElement>, cx: &mut Context<Self>| -> Vec<AnyElement> {
+            let el = el.or_else(|| this.editing.then(|| this.placeholder(item, cc_model::section_height(&s), look, words)));
+            el.map(|el| this.editable(item, el, None, look, cx)).into_iter().collect()
+        };
         match s {
-            Section::InUse => vec![self.render_in_use(look, words)],
-            Section::Tiles(_) => self.render_tiles(look, words, cx),
-            Section::Media => self.render_media(look, words, cx).into_iter().collect(),
-            Section::Sound => self.render_sound(panel_width, look, words, cx).into_iter().collect(),
-            Section::Brightness(_) => self.render_brightness(panel_width, look, cx).into_iter().collect(),
-            Section::Bottom => vec![self.render_bottom(panel_width, look, words, cx)],
+            Section::InUse => {
+                let line = (self.in_use.any()).then(|| self.render_in_use(look, words));
+                card(self, Item::InUse, line, cx)
+            }
+            Section::Tiles(_, run) => plan.runs.get(run).map(|rows| self.render_run(rows, panel_width, look, words, cx)).unwrap_or_default(),
+            Section::Media(tall) => {
+                let media = self.render_media(tall, look, words, cx);
+                card(self, Item::Media, media, cx)
+            }
+            Section::Sound(tall) => {
+                let sound = self.render_sound(tall, panel_width, look, words, cx);
+                card(self, Item::Sound, sound, cx)
+            }
+            Section::Brightness(_, tall) => {
+                let bright = self.render_brightness(tall, panel_width, look, cx);
+                card(self, Item::Brightness, bright, cx)
+            }
+            Section::Bottom => vec![self.render_bottom(plan, panel_width, look, words, cx)],
             Section::Detail(..) => Vec::new(),
         }
     }
 
+    /// What the edit mode shows for a card that has nothing to show now (nothing plays, nobody uses the microphone): its symbol and
+    /// name, `height` tall.
+    fn placeholder(&self, item: Item, height: f32, look: &Look, words: Words) -> AnyElement {
+        let secondary = look.pal.text_secondary().hsla();
+        let (icon, text) = match item {
+            Item::Media => (L::Music, t!("Hiçbir şey çalmıyor")),
+            Item::InUse => (L::Mic, item.name(words)),
+            _ => (L::LayoutGrid, item.name(words)),
+        };
+        let base = if item == Item::InUse { div() } else { self.card(look) };
+        base.h(px(height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .text_xs()
+            .text_color(secondary)
+            .child(Icon::new(icon).size(icon::SM).text_color(secondary))
+            .child(text)
+            .into_any_element()
+    }
+
     /// The place a detail opens out in at `now` ms (0 folded, 1 open, a little past either while the spring swings): the
     /// cards it takes the place of, fading, and over them its card, growing out of the edge that stays.
-    fn render_area(&self, area: &Area, now: u64, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn render_area(&self, area: &Area, plan: &Plan, now: u64, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
         let t = self.unfold.value(now);
         let (place_h, card_h) = (area.place(t), area.card(t));
         // (a place that takes the place of nothing brings its gap with it as it opens: `Area::spare_gap`)
@@ -2455,7 +2990,7 @@ impl CcView {
             let mut under = v_flex().absolute().left_0().right_0().gap(px(cc_model::GAP)).opacity((1.0 - t).clamp(0.0, 1.0));
             under = if area.upwards { under.top_0() } else { under.bottom_0() };
             for s in &area.covered {
-                under = under.children(self.section(*s, panel_width, look, words, cx));
+                under = under.children(self.section(*s, plan, panel_width, look, words, cx));
             }
             let mut seen = div().absolute().left_0().right_0().h(px((area.room - card_h).max(0.0))).overflow_hidden();
             seen = if area.upwards { seen.top_0() } else { seen.bottom_0() };
@@ -2502,6 +3037,7 @@ impl CcView {
 
     fn render_brightness(
         &self,
+        tall: bool,
         panel_width: f32,
         look: &Look,
         cx: &mut Context<Self>,
@@ -2509,6 +3045,27 @@ impl CcView {
         let screens: Vec<(usize, BrightnessSnapshot)> = self.brightness.iter().copied().enumerate().filter(|(_, b)| b.available).collect();
         if screens.is_empty() {
             return None;
+        }
+        // the tall card (the edit mode's large size, with more than one display): a row for each display, its number and its slider
+        if tall && screens.len() > 1 {
+            let secondary = look.pal.text_secondary().hsla();
+            let slider_w = (cc_model::card_inner_width(panel_width) - cc_model::HEAD - cc_model::ROW_GAP).max(0.0);
+            let mut card = self.card(look).flex_shrink_0().h(px(cc_model::brightness_tall_height(screens.len()))).p(px(cc_model::CARD_PAD)).flex().flex_col().gap(px(cc_model::ROW_GAP));
+            for (i, b) in screens {
+                let number = div()
+                    .size(px(cc_model::HEAD))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(look.pal.field_fill().hsla())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child((i + 1).to_string());
+                card = card.child(h_flex().h(px(cc_model::TALL_ROW_H)).gap(px(cc_model::ROW_GAP)).items_center().child(number).child(self.slider_of(SL_SCREEN + i, b.fraction(), slider_w, look, cx)));
+            }
+            return Some(card.child(div().h(px(cc_model::TALL_LINE_H - cc_model::ROW_GAP)).pl(px(4.)).text_xs().text_color(secondary).child(t!("Parlaklık"))).into_any_element());
         }
         let now = self.now_ms();
         let secondary = look.pal.text_secondary().hsla();
@@ -2573,12 +3130,16 @@ impl CcView {
     /// own three at the right. All of one size, which gets smaller when the user shows more buttons than fit at the full one.
     fn render_bottom(
         &self,
+        plan: &Plan,
         panel_width: f32,
         look: &Look,
         words: Words,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (state, quick) = (self.quick_state(), self.quick_now(cx));
+        let (state, quick) = (self.quick_state(), plan.bottom.clone());
+        if self.editing {
+            return self.render_bottom_editing(&quick, &state, panel_width, look, words, cx);
+        }
         // (where rustyfiles is the shell there is no Explorer, and nothing that would answer Win+A)
         let windows = self.windows_shell && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_windows_button);
         let (size, gap) = cc_model::bottom_buttons(quick.len() + 3 + usize::from(windows), (panel_width - 2.0 * cc_model::PAD).max(0.0));
@@ -2604,10 +3165,87 @@ impl CcView {
             })
             .child(
                 self.round_button("cc-edit", L::SlidersHorizontal, size, false, look, (Some(&edit_focus), Some(t!("Paneli düzenle"))))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_edit(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_edit(cx))),
             )
             .child(self.round_button("cc-snip", L::Scissors, size, false, look, (Some(&snip_focus), Some(t!("Ekran alıntısı")))).on_click(cx.listener(|this, _, _, cx| this.start_snip(cx))))
             .child(self.round_button("cc-gear", L::Settings, size, false, look, (Some(&focus), Some(t!("Ayarlar")))).on_click(cx.listener(|this, _, _, cx| this.open_settings("ms-settings:", cx))));
+        h_flex().h(px(cc_model::BOTTOM_H)).flex_shrink_0().items_center().justify_between().child(left).child(right).into_any_element()
+    }
+
+    /// The bottom row in the edit mode: the round quick buttons, each dragged to another place (onto another item), pressed to
+    /// become a tile ([`Item::next_size`]), hidden with its small eye (dimmed while hidden); at the right, back to the panel's own
+    /// arrangement, Settings > Dock, and done (the lit one).
+    #[allow(clippy::too_many_arguments)]
+    fn render_bottom_editing(&self, quick: &[Quick], state: &QuickState, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+        // (the buttons, the drop place after them, and the panel's own three)
+        let (size, gap) = cc_model::bottom_buttons(quick.len() + 4, (panel_width - 2.0 * cc_model::PAD).max(0.0));
+        let (accent, on_accent) = (look.accent, look.on_accent);
+        let mut left = h_flex().gap(px(gap)).items_center();
+        for &q in quick {
+            let item = Item::Quick(q);
+            let hidden = self.hidden_item(item, cx);
+            let name: SharedString = q.name(words).into();
+            let eye = div()
+                .id(("cc-quick-eye", q as usize))
+                .absolute()
+                .top(px(-5.))
+                .right(px(-5.))
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(accent)
+                .cursor_pointer()
+                .tooltip(move |_, cx| rf_ui::tooltip::label(if hidden { t!("Göster") } else { t!("Gizle") }, cx))
+                .child(Icon::new(if hidden { L::Eye } else { L::EyeOff }).size(px(10.)).text_color(on_accent))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.edit_hide(item, cx);
+                }));
+            let button = self
+                .round_button(("cc-quick", q as usize), q.icon(state), size, q.lit(state), look, (None, Some(t!("Boyutu değiştir"))))
+                .opacity(if hidden { 0.35 } else { 1.0 })
+                .on_click(cx.listener(move |this, _, _, cx| this.edit_resize(item, cx)))
+                .on_drag(EditDrag(item), move |_, _, _, cx| cx.new(|_| EditGhost { name: name.clone(), fill: accent, text: on_accent }))
+                .drag_over::<EditDrag>(move |s, _, _, _| s.border_color(accent))
+                .on_drop(cx.listener(move |this, d: &EditDrag, _, cx| this.edit_drop(d.0, Some(item), true, cx)));
+            left = left.child(div().relative().child(button).child(eye));
+        }
+        // the place past the last round button: a quick button of the grid dropped there becomes the last round button (the user
+        // asked that dragging one to the quick buttons put it there); the whole room up to the panel's own buttons takes the drop
+        let slot = h_flex()
+            .id("cc-quick-slot")
+            .flex_1()
+            .h(px(size))
+            .items_center()
+            .rounded_full()
+            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Hızlı düğmelere taşımak için buraya bırakın"), cx))
+            .child(
+                div()
+                    .size(px(size))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_dashed()
+                    .border_color(accent.opacity(0.6))
+                    .child(Icon::new(L::Plus).size(px(size * 0.4)).text_color(accent)),
+            )
+            .drag_over::<EditDrag>(move |s, _, _, _| s.bg(accent.opacity(0.2)))
+            .on_drop(cx.listener(|this, d: &EditDrag, _, cx| this.edit_drop(d.0, None, true, cx)));
+        let left = left.flex_1().min_w_0().child(slot);
+        let reset_focus = self.stop("cc-edit-reset", 0, cx);
+        let settings_focus = self.stop("cc-edit-settings", 0, cx);
+        let done_focus = self.stop("cc-edit", 0, cx);
+        let right = h_flex()
+            .gap(px(gap))
+            .items_center()
+            .child(self.round_button("cc-edit-reset", L::RotateCcw, size, false, look, (Some(&reset_focus), Some(t!("Varsayılana döndür")))).on_click(cx.listener(|this, _, _, cx| this.edit_reset(cx))))
+            .child(self.round_button("cc-edit-settings", L::Settings, size, false, look, (Some(&settings_focus), Some(t!("Ayarlar")))).on_click(cx.listener(|this, _, _, cx| this.open_edit_settings(cx))))
+            .child(self.round_button("cc-edit", L::Check, size, true, look, (Some(&done_focus), Some(t!("Bitti")))).on_click(cx.listener(|this, _, _, cx| this.toggle_edit(cx))));
         h_flex().h(px(cc_model::BOTTOM_H)).flex_shrink_0().items_center().justify_between().child(left).child(right).into_any_element()
     }
 }
@@ -2630,6 +3268,13 @@ pub(crate) fn art_image(a: &Artwork) -> Option<Arc<RenderImage>> {
 /// The Wi-Fi in use wants a sign-in on its own page before it lets anything through (`Reach::SignIn`).
 fn wants_sign_in(cx: &App) -> bool {
     sysstate::network(cx).is_some_and(|n| matches!(n.link, Link::WiFi { .. }) && n.reach == network::Reach::SignIn)
+}
+
+/// The tallest the panel is made on a screen `screen_h` logical px tall: 85% of it, and at least the dock's room and a margin
+/// less than all of it, never under 320 px. Past it the panel's content scrolls (a user's panel with every part large ran under
+/// the dock, its bottom row out of reach).
+fn max_height(screen_h: f32) -> f32 {
+    (screen_h * 0.85).min(screen_h - 140.0).max(320.0)
 }
 
 /// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
@@ -2667,6 +3312,7 @@ impl Render for CcView {
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
         };
         let now = self.now_ms();
+        self.follow_screen(window, cx);
         if grown.is_none() {
             self.refit(cx);
         }
@@ -2676,21 +3322,42 @@ impl Render for CcView {
             window.request_animation_frame();
         }
 
-        let mut body = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
-        let layout = cc_model::layout(&self.shown_now(cx));
-        // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).
-        if grown.is_some() {
-            body = body.justify_end();
+        let plan = self.plan_now(cx);
+        let shown = self.shown_with(&plan, cx);
+        // (taller than the room the window has, which the screen sets: the content scrolls, from its top, with its full height)
+        let content_h = cc_model::height_at(&shown, self.unfold.value(now));
+        let room = grown.map_or(f32::from(window.viewport_size().height), |frame| frame.area[3]).min(self.max_h.get());
+        let scrolls = content_h > room + 0.5;
+        let mut layout = cc_model::layout(&shown);
+        // (while the content scrolls, the bottom row stays where it is under it: the quick buttons, and in the edit mode the button
+        // that ends it, are always in sight, as the user asked)
+        let pinned = scrolls && layout.after.last() == Some(&Section::Bottom);
+        if pinned {
+            layout.after.pop();
         }
+        let mut cards = v_flex().w_full().gap(px(cc_model::GAP));
         for s in layout.before {
-            body = body.children(self.section(s, panel_width, &look, words, cx));
+            cards = cards.children(self.section(s, &plan, panel_width, &look, words, cx));
         }
         if let Some(area) = &layout.area {
-            body = body.child(self.render_area(area, now, panel_width, &look, words, cx));
+            cards = cards.child(self.render_area(area, &plan, now, panel_width, &look, words, cx));
         }
         for s in layout.after {
-            body = body.children(self.section(s, panel_width, &look, words, cx));
+            cards = cards.children(self.section(s, &plan, panel_width, &look, words, cx));
         }
+        let outer = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
+        let body = if pinned {
+            // the cards' own height: the content less its padding and the bottom row with its gap
+            let cards_h = (content_h - 2.0 * cc_model::PAD - cc_model::BOTTOM_H - cc_model::GAP).max(0.0);
+            outer
+                .child(div().id("cc-scroll").w_full().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(cards.h(px(cards_h)).flex_shrink_0()))
+                .children(self.section(Section::Bottom, &plan, panel_width, &look, words, cx))
+        } else {
+            // Grown panels anchor to the island below, so bottom-aligning the cards keeps the lower ones stationary without flipping alignment between closed and open details (issue 3295).
+            let cards = if grown.is_some() { cards.flex_1().justify_end() } else { cards.flex_1() };
+            outer.child(cards)
+        };
+        let body = div().id("cc-body").size_full().child(body);
         let font = super::host::dock_font(cx);
         div()
             .id("control-centre")
@@ -2704,6 +3371,14 @@ impl Render for CcView {
             .text_color(look.pal.text().hsla())
             .text_size(px(13.))
             .track_focus(&self.focus)
+            // (a grip's drag is followed here, where the pointer is wherever the panel's layout moves the grip to, and ends with the
+            // button let go anywhere)
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeDrag>, window, cx| {
+                let item = e.drag(cx).0;
+                this.resize_move(item, e.event.position, window, cx);
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_resize(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_resize(cx)))
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
                 "escape" => {
                     cx.stop_propagation();
@@ -2745,7 +3420,7 @@ fn slider_label(fraction: f32, last: &mut Option<(i32, SharedString)>) -> Shared
 
 #[cfg(test)]
 mod tests {
-    use super::{MIXER_MIN_SLIDER_W, MIXER_SLIDER_W, SL_APP, SL_MIC, SL_SCREEN, SL_SCREEN_ALL, SL_SCREEN_ROW, SL_VOLUME, cc_model, mixer_slider_width, screen_targets};
+    use super::{MIXER_MIN_SLIDER_W, MIXER_SLIDER_W, SL_APP, SL_MIC, SL_SCREEN, SL_SCREEN_ALL, SL_SCREEN_ROW, SL_VOLUME, cc_model, max_height, mixer_slider_width, screen_targets};
 
     #[test]
     fn the_slider_for_all_moves_every_display_and_the_others_move_one() {
@@ -2758,6 +3433,19 @@ mod tests {
         for other in [SL_VOLUME, SL_MIC, SL_APP, SL_APP + 3] {
             assert!(screen_targets(other, &answering).is_empty(), "{other}");
         }
+    }
+
+    #[test]
+    fn the_panel_is_never_taller_than_most_of_its_screen() {
+        // a 1080 px screen: 85% of it, which leaves the dock and a margin
+        assert!((max_height(1080.0) - 918.0).abs() < 0.01);
+        // a short screen keeps the dock's room and the margin
+        assert_eq!(max_height(700.0), 560.0);
+        // and a tiny one still gets a usable panel
+        assert_eq!(max_height(300.0), 320.0);
+        // the panel's own usual height fits under the limit of an ordinary screen: only many large parts scroll
+        let usual = cc_model::Shown { tiles: 3, media: true, sound: true, brightness: 2, in_use: true, ..Default::default() };
+        assert!(cc_model::height_at(&usual, 0.0) < max_height(1080.0));
     }
 
     #[test]

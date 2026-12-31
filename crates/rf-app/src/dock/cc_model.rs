@@ -27,6 +27,20 @@ pub const MEDIA_H: f32 = 88.0;
 pub const SOUND_H: f32 = 72.0;
 pub const BRIGHTNESS_H: f32 = 72.0;
 pub const BOTTOM_H: f32 = 36.0;
+/// The tall cards of the panel's edit mode ([`Size::Tall`]): media with the large artwork and its controls under it, the sound card
+/// with a row for the speaker and one for the microphone, the brightness card with a row for each display.
+pub const MEDIA_TALL_H: f32 = 172.0;
+pub const SOUND_TALL_H: f32 = 128.0;
+/// A tall card's row (its round button and its slider) and the line under the card's rows; the padding of a card.
+pub const TALL_ROW_H: f32 = 28.0;
+pub const TALL_LINE_H: f32 = 20.0;
+pub const CARD_PAD: f32 = 12.0;
+
+/// The tall brightness card's height for `displays` displays: a row each, the gaps between them, the line, the padding.
+pub fn brightness_tall_height(displays: usize) -> f32 {
+    let n = displays.max(1) as f32;
+    2.0 * CARD_PAD + n * TALL_ROW_H + (n - 1.0) * ROW_GAP + TALL_LINE_H
+}
 /// A round button at the head of a slider (the speaker, the microphone, a display's number): what an item of a row that opens one
 /// item at a time is while it is not the open one.
 pub const HEAD: f32 = 28.0;
@@ -140,7 +154,7 @@ pub fn detail_height(rows: usize) -> f32 {
 }
 
 /// What decides the sections of the panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Shown {
     /// A program is using the microphone or the camera: the line that says so.
     pub in_use: bool,
@@ -153,22 +167,53 @@ pub struct Shown {
     pub brightness: usize,
     /// What is opened out, and how many rows it has; `None` while nothing is.
     pub detail: Option<(Detail, usize)>,
+    /// The sections in the order and at the sizes the user arranged them in the panel's edit mode ([`plan`]); `None`: the
+    /// panel's own order from the fields above, everything at its normal size.
+    pub order: Option<Order>,
+    /// The run of tiles (its number in the plan) that holds the tile whose list is opened out: a tile's list opens out under the
+    /// run it stands in.
+    pub detail_run: usize,
+}
+
+/// The most sections a plan can have: the line, three cards and the runs of tiles between them.
+pub const MAX_SECTIONS: usize = 12;
+
+/// The sections of a plan, kept in a plain value so that [`Shown`] stays one.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Order {
+    list: [Option<Section>; MAX_SECTIONS],
+}
+
+impl Order {
+    pub fn of(sections: &[Section]) -> Order {
+        let mut list = [None; MAX_SECTIONS];
+        for (slot, s) in list.iter_mut().zip(sections) {
+            *slot = Some(*s);
+        }
+        Order { list }
+    }
+
+    pub fn sections(&self) -> impl Iterator<Item = Section> + '_ {
+        self.list.iter().map_while(|s| *s)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Section {
     InUse,
-    /// The tiles, two to a row: the number of rows.
-    Tiles(usize),
-    Media,
+    /// A run of tiles, two to a row (a wide one takes a row alone): the number of rows, and which run it is (its place in
+    /// [`Plan::runs`]; the panel's own order has one run, 0).
+    Tiles(usize, usize),
+    /// What plays; `true` is the tall card, with the large artwork.
+    Media(bool),
     /// What is opened out, as one card of this height, IN THE PLACE of the sections it covers. (Made by [`sections`] alone, which
     /// is the layout in the form the tests read; the view draws from [`layout`].)
     #[cfg_attr(not(test), allow(dead_code))]
     Detail(Detail, f32),
-    /// The speaker and the microphone, in one row.
-    Sound,
-    /// The brightness card: how many displays share its row.
-    Brightness(usize),
+    /// The speaker and the microphone, in one row; `true` is the tall card, a row and a slider for each.
+    Sound(bool),
+    /// The brightness card: how many displays share its row; `true` is the tall card, a row and a slider for each display.
+    Brightness(usize, bool),
     /// The quick buttons and the panel's own three, in one row.
     Bottom,
 }
@@ -223,12 +268,15 @@ pub struct Layout {
 /// and in each the one that was pressed has the slider while the others are a round button ([`Swap`]). The quick buttons stand in
 /// the bottom row, in the room beside the panel's own three.
 fn base(s: &Shown) -> Vec<Section> {
+    if let Some(order) = &s.order {
+        return order.sections().collect();
+    }
     [
         s.in_use.then_some(Section::InUse),
-        (s.tiles > 0).then(|| Section::Tiles(s.tiles.div_ceil(2))),
-        s.media.then_some(Section::Media),
-        s.sound.then_some(Section::Sound),
-        (s.brightness > 0).then_some(Section::Brightness(s.brightness)),
+        (s.tiles > 0).then(|| Section::Tiles(s.tiles.div_ceil(2), 0)),
+        s.media.then_some(Section::Media(false)),
+        s.sound.then_some(Section::Sound(false)),
+        (s.brightness > 0).then_some(Section::Brightness(s.brightness, false)),
     ]
     .into_iter()
     .flatten()
@@ -250,9 +298,9 @@ pub fn layout(s: &Shown) -> Layout {
     let owner = s.detail.and_then(|(d, rows)| {
         // (the outputs and the inputs both open out of the sound card, which has the speaker and the microphone)
         let at = all.iter().position(|sec| match d {
-            Detail::Screens => matches!(sec, Section::Brightness(_)),
-            d if d.upwards() => *sec == Section::Sound,
-            _ => matches!(sec, Section::Tiles(_)),
+            Detail::Screens => matches!(sec, Section::Brightness(..)),
+            d if d.upwards() => matches!(sec, Section::Sound(_)),
+            _ => matches!(sec, Section::Tiles(_, run) if *run == s.detail_run),
         })?;
         Some((d, rows, at))
     });
@@ -281,11 +329,11 @@ pub fn sections(s: &Shown) -> Vec<Section> {
 pub fn section_height(s: &Section) -> f32 {
     match s {
         Section::InUse => IN_USE_H,
-        Section::Tiles(rows) => *rows as f32 * TILE_H + rows.saturating_sub(1) as f32 * GAP,
-        Section::Media => MEDIA_H,
+        Section::Tiles(rows, _) => *rows as f32 * TILE_H + rows.saturating_sub(1) as f32 * GAP,
+        Section::Media(tall) => if *tall { MEDIA_TALL_H } else { MEDIA_H },
         Section::Detail(_, h) => *h,
-        Section::Sound => SOUND_H,
-        Section::Brightness(_) => BRIGHTNESS_H,
+        Section::Sound(tall) => if *tall { SOUND_TALL_H } else { SOUND_H },
+        Section::Brightness(n, tall) => if *tall { brightness_tall_height(*n) } else { BRIGHTNESS_H },
         Section::Bottom => BOTTOM_H,
     }
 }
@@ -588,6 +636,8 @@ pub struct QuickState {
     pub night: Option<bool>,
     pub airplane: Option<bool>,
     pub hotspot: Option<bool>,
+    /// The devices connected to the hotspot now (its tile says how many).
+    pub hotspot_clients: u32,
     /// "Do not disturb" is on.
     pub focus: bool,
 }
@@ -764,6 +814,353 @@ pub fn with_hidden(list: &[String], key: &str, hide: bool) -> Vec<String> {
     out.sort_by_key(|k| order(k));
     out.dedup();
     out
+}
+
+// ------------------------------------------------------------------ the user's arrangement (the panel's edit mode)
+
+/// A part of the panel that is placed and sized in the panel's edit mode (the button with the sliders): the line about the
+/// microphone and the camera, a tile, a card, a quick button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    InUse,
+    Tile(Tile),
+    Media,
+    Sound,
+    Brightness,
+    Quick(Quick),
+}
+
+/// The cells of a row of the panel's grid: a tile is one to four of them wide.
+pub const CELLS: u8 = 4;
+
+/// How big an item is ([`Item::sizes`] says which it can be).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    /// A quick button as a round button in the bottom row (where the quick buttons stand until one is put in the grid).
+    Small,
+    /// This many of a row's four cells wide ([`CELLS`]): a tile, or a quick button put in the grid (one cell is its round button
+    /// alone, two or more its name and state beside it). A card is always the whole row, `Cells(4)` at its usual height.
+    Cells(u8),
+    /// A tall card, with more in it.
+    Tall,
+}
+
+impl Size {
+    fn key(self) -> String {
+        match self {
+            Size::Small => "small".to_string(),
+            Size::Cells(n) => format!("w{n}"),
+            Size::Tall => "tall".to_string(),
+        }
+    }
+
+    /// The size a saved name stands for, for that item: the names of [`Size::key`], and `normal` / `large`, which an arrangement
+    /// saved before the grid had four cells used (half a row and the whole row; a usual and a tall card).
+    fn of_key(item: Item, key: &str) -> Option<Size> {
+        let card = matches!(item, Item::InUse | Item::Media | Item::Sound | Item::Brightness);
+        match key {
+            "small" => Some(Size::Small),
+            "tall" | "large" if card => Some(Size::Tall),
+            "large" => Some(Size::Cells(CELLS)),
+            "normal" => Some(if card { Size::Cells(CELLS) } else { Size::Cells(2) }),
+            _ => key.strip_prefix('w').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=CELLS).contains(n)).map(Size::Cells),
+        }
+    }
+}
+
+const TILES: [Tile; 4] = [Tile::Wifi, Tile::Bluetooth, Tile::Network, Tile::Battery];
+
+impl Item {
+    /// Every item, in the panel's own order.
+    pub fn all() -> Vec<Item> {
+        let mut v = vec![Item::InUse];
+        v.extend(TILES.map(Item::Tile));
+        v.extend([Item::Media, Item::Sound, Item::Brightness]);
+        v.extend(Quick::ALL.map(Item::Quick));
+        v
+    }
+
+    /// Its name in the settings' lists (`dock_cc_hidden`, `dock_cc_layout`): one of [`PARTS`] or [`Quick::key`].
+    pub fn key(self) -> &'static str {
+        match self {
+            Item::InUse => "inuse",
+            Item::Tile(Tile::Wifi) => "wifi",
+            Item::Tile(Tile::Bluetooth) => "bluetooth",
+            Item::Tile(Tile::Network) => "network",
+            Item::Tile(Tile::Battery) => "battery",
+            Item::Media => "media",
+            Item::Sound => "sound",
+            Item::Brightness => "brightness",
+            Item::Quick(q) => q.key(),
+        }
+    }
+
+    pub fn of_key(key: &str) -> Option<Item> {
+        Item::all().into_iter().find(|i| i.key() == key)
+    }
+
+    /// The sizes it can be, smallest first: a tile two to four cells wide (one cell has no room for its words), a quick button
+    /// round in the bottom row or one to four cells in the grid, a card at its usual height or tall, the line one way only.
+    pub fn sizes(self) -> &'static [Size] {
+        match self {
+            Item::InUse => &[Size::Cells(CELLS)],
+            Item::Tile(_) => &[Size::Cells(2), Size::Cells(3), Size::Cells(4)],
+            Item::Quick(_) => &[Size::Small, Size::Cells(1), Size::Cells(2), Size::Cells(3), Size::Cells(4)],
+            Item::Media | Item::Sound | Item::Brightness => &[Size::Cells(CELLS), Size::Tall],
+        }
+    }
+
+    pub fn default_size(self) -> Size {
+        match self {
+            Item::Quick(_) => Size::Small,
+            Item::Tile(_) => Size::Cells(2),
+            _ => Size::Cells(CELLS),
+        }
+    }
+
+    /// The size a press on a round quick button in the edit mode goes to: the next of its sizes, and round again.
+    pub fn next_size(self, now: Size) -> Size {
+        let sizes = self.sizes();
+        let at = sizes.iter().position(|s| *s == now).unwrap_or(0);
+        sizes[(at + 1) % sizes.len()]
+    }
+
+    /// It stands in the grid's rows of tiles at this size.
+    pub fn is_tile(self, size: Size) -> bool {
+        match self {
+            Item::Tile(_) => true,
+            Item::Quick(_) => size != Size::Small,
+            _ => false,
+        }
+    }
+
+    pub fn name(self, w: Words) -> &'static str {
+        match self {
+            Item::Quick(q) => q.name(w),
+            other => part_name(other.key(), w),
+        }
+    }
+}
+
+/// The cells of a row an item takes at a size (a card and the line: the whole row).
+pub fn cells_of(size: Size) -> u8 {
+    match size {
+        Size::Cells(n) => n.clamp(1, CELLS),
+        _ => CELLS,
+    }
+}
+
+/// The user's arrangement, from `dock_cc_layout`: every item once, in the user's order, at its size. An entry is the item's key, or
+/// the key and a size (`media:tall`, `wifi:w3`); an entry this version does not know, a second entry for an item, and a size the item
+/// cannot be are passed over. An item the list does not name (all of them while nothing was arranged, a new one, or one saved before
+/// it existed) stands where the panel's own order puts it: right after the item before it there. In that order the tiles are in the
+/// machine's own order (`tiles`: a PC without Wi-Fi has the network first), and while nothing was arranged the last of an odd number
+/// of them takes its row, as it always did.
+pub fn arrangement(saved: &[String], tiles: &[Tile]) -> Vec<(Item, Size)> {
+    let mut own = Item::all();
+    let at: Vec<usize> = own.iter().enumerate().filter(|(_, i)| matches!(i, Item::Tile(_))).map(|(n, _)| n).collect();
+    let machine = tiles.iter().copied().chain(TILES.into_iter().filter(|t| !tiles.contains(t)));
+    for (n, t) in at.into_iter().zip(machine) {
+        own[n] = Item::Tile(t);
+    }
+    let mut list: Vec<(Item, Size)> = Vec::new();
+    for entry in saved {
+        let (key, size) = entry.split_once(':').map_or((entry.as_str(), None), |(k, s)| (k, Some(s)));
+        let Some(item) = Item::of_key(key) else { continue };
+        if list.iter().any(|(i, _)| *i == item) {
+            continue;
+        }
+        let size = size.and_then(|s| Size::of_key(item, s)).filter(|s| item.sizes().contains(s));
+        list.push((item, size.unwrap_or(item.default_size())));
+    }
+    let fresh = list.is_empty();
+    for (n, item) in own.iter().enumerate() {
+        if list.iter().any(|(i, _)| i == item) {
+            continue;
+        }
+        let at = own[..n].iter().rev().find_map(|prev| list.iter().position(|(i, _)| i == prev)).map_or(0, |p| p + 1);
+        list.insert(at, (*item, item.default_size()));
+    }
+    if fresh && tiles.len() % 2 == 1
+        && let Some(last) = tiles.last()
+    {
+        list = with_size(&list, Item::Tile(*last), Size::Cells(CELLS));
+    }
+    list
+}
+
+/// The list as `dock_cc_layout` keeps it: every item in its order, with its size where that is not its usual one.
+pub fn saved_form(list: &[(Item, Size)]) -> Vec<String> {
+    list.iter().map(|(i, s)| if *s == i.default_size() { i.key().to_string() } else { format!("{}:{}", i.key(), s.key()) }).collect()
+}
+
+/// The list with `item` moved to where `onto` is: after it when it came from above, before it when it came from below, which is
+/// where the pointer that dragged one onto the other leaves it.
+pub fn moved(list: &[(Item, Size)], item: Item, onto: Item) -> Vec<(Item, Size)> {
+    let mut v = list.to_vec();
+    let (Some(from), Some(to)) = (v.iter().position(|(i, _)| *i == item), v.iter().position(|(i, _)| *i == onto)) else { return v };
+    if from != to {
+        let e = v.remove(from);
+        v.insert(to.min(v.len()), e);
+    }
+    v
+}
+
+/// The list with `item` at its next size ([`Item::next_size`]).
+pub fn resized(list: &[(Item, Size)], item: Item) -> Vec<(Item, Size)> {
+    list.iter().map(|(i, s)| if *i == item { (*i, i.next_size(*s)) } else { (*i, *s) }).collect()
+}
+
+/// The list with `item` at `size` (one it can be; another is left as it was).
+pub fn with_size(list: &[(Item, Size)], item: Item, size: Size) -> Vec<(Item, Size)> {
+    list.iter().map(|(i, s)| if *i == item && i.sizes().contains(&size) { (*i, size) } else { (*i, *s) }).collect()
+}
+
+/// An item dropped in the edit mode: dropped on another item it takes that one's place ([`moved`]); dropped on the bottom row (on
+/// one of its round quick buttons, `onto`, or past the last one, `None`) a quick button goes there as a round button, and a quick
+/// button dragged out of the bottom row onto an item of the grid becomes one cell of the grid there. A tile or a card dropped on the
+/// bottom row stays where it was: it has no round form.
+pub fn dropped(list: &[(Item, Size)], item: Item, onto: Option<Item>, on_bottom_row: bool) -> Vec<(Item, Size)> {
+    let size_of = |l: &[(Item, Size)], i: Item| l.iter().find(|(x, _)| *x == i).map(|(_, s)| *s);
+    if on_bottom_row {
+        if !matches!(item, Item::Quick(_)) {
+            return list.to_vec();
+        }
+        let placed = match onto {
+            Some(target) => moved(list, item, target),
+            None => {
+                // past the last round button: right after the last of them in the list
+                let mut v = list.to_vec();
+                let Some(from) = v.iter().position(|(i, _)| *i == item) else { return v };
+                let e = v.remove(from);
+                let at = v.iter().rposition(|(i, s)| matches!(i, Item::Quick(_)) && *s == Size::Small).map_or(v.len(), |p| p + 1);
+                v.insert(at, e);
+                v
+            }
+        };
+        return with_size(&placed, item, Size::Small);
+    }
+    let Some(target) = onto else { return list.to_vec() };
+    let placed = moved(list, item, target);
+    if matches!(item, Item::Quick(_)) && size_of(list, item) == Some(Size::Small) {
+        with_size(&placed, item, Size::Cells(1))
+    } else {
+        placed
+    }
+}
+
+/// How far up a card's grip is dragged for each size it grows by (logical px).
+pub const CARD_STEP: f32 = 40.0;
+
+/// The size an item's grip leaves it at, dragged by (`dx`, `dy`) logical px from where the drag began, from the size it had then
+/// (`from`), in a panel whose rows are `row` px wide: the edit mode's resizing, which snaps to the grid as the pointer goes (the
+/// panel is laid out again at each step, so the grid is seen to fill). A tile, or a quick button, is one cell wider for each cell's
+/// width (a quarter of the row) it is dragged to the right and narrower to the left, down to one cell: a grip never makes a quick
+/// button the round one of the bottom row (the user asked that a cell stay a cell; dragging the button onto the bottom row does that,
+/// [`dropped`]). A card grows by one for each [`CARD_STEP`] its grip on its top edge is dragged up (the panel stands on the dock, so
+/// a card's top is the edge that moves) and shrinks downwards. Never past its smallest or largest size in the grid.
+pub fn resized_by(item: Item, from: Size, dx: f32, dy: f32, row: f32) -> Size {
+    let sizes: Vec<Size> = item.sizes().iter().copied().filter(|s| *s != Size::Small).collect();
+    let at = sizes.iter().position(|s| *s == from).unwrap_or(0) as i32;
+    let steps = match item {
+        Item::Tile(_) | Item::Quick(_) => (dx / (row / f32::from(CELLS)).max(1.0)).round(),
+        _ => (-dy / CARD_STEP).round(),
+    } as i32;
+    sizes[(at + steps).clamp(0, sizes.len() as i32 - 1) as usize]
+}
+
+/// A row of the grid: its tiles, each with the cells it takes, at most [`CELLS`] in all (a row may end with empty cells).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row(pub Vec<(Item, u8)>);
+
+/// What the view lays out, from the arrangement and what is there.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Plan {
+    /// The sections top to bottom, without the bottom row (always there).
+    pub sections: Vec<Section>,
+    /// The rows of each run of tiles (`Section::Tiles(_, run)`).
+    pub runs: Vec<Vec<Row>>,
+    /// The quick buttons of the bottom row, in their order.
+    pub bottom: Vec<Quick>,
+}
+
+impl Plan {
+    /// The run that holds `item`, when it is a tile of one.
+    pub fn run_of(&self, item: Item) -> Option<usize> {
+        self.runs.iter().position(|rows| rows.iter().any(|r| r.0.iter().any(|(i, _)| *i == item)))
+    }
+}
+
+/// The panel laid out from the arrangement: the items that are there (`there`), in the user's order and at their sizes. Tiles, and
+/// quick buttons put in the grid, that follow each other fill rows of four cells, each as many as it is wide; one that does not fit
+/// in what is left of a row starts the next. A card ends the run. A round quick button goes to the bottom row. A card is tall only
+/// where its tall form has more to show here (`more`: the sound card with both the speaker and the microphone, the brightness card
+/// with more than one display); `displays` is the number of the brightness card's displays. With nothing arranged this is the
+/// panel's own order: the line, the tiles two to a row, media, sound, brightness.
+pub fn plan(list: &[(Item, Size)], there: &dyn Fn(Item) -> bool, more: &dyn Fn(Item) -> bool, displays: usize) -> Plan {
+    fn end_run(p: &mut Plan, run: &mut Vec<Row>, row: &mut Vec<(Item, u8)>) {
+        if !row.is_empty() {
+            run.push(Row(std::mem::take(row)));
+        }
+        if !run.is_empty() {
+            p.sections.push(Section::Tiles(run.len(), p.runs.len()));
+            p.runs.push(std::mem::take(run));
+        }
+    }
+    let mut p = Plan::default();
+    let (mut run, mut row): (Vec<Row>, Vec<(Item, u8)>) = (Vec::new(), Vec::new());
+    for &(item, size) in list {
+        if !there(item) {
+            continue;
+        }
+        if let Item::Quick(q) = item
+            && size == Size::Small
+        {
+            p.bottom.push(q);
+            continue;
+        }
+        if item.is_tile(size) {
+            let n = cells_of(size);
+            let used: u8 = row.iter().map(|(_, c)| c).sum();
+            if used + n > CELLS {
+                run.push(Row(std::mem::take(&mut row)));
+            }
+            row.push((item, n));
+            if row.iter().map(|(_, c)| c).sum::<u8>() == CELLS {
+                run.push(Row(std::mem::take(&mut row)));
+            }
+            continue;
+        }
+        end_run(&mut p, &mut run, &mut row);
+        let tall = size == Size::Tall && more(item);
+        p.sections.push(match item {
+            Item::InUse => Section::InUse,
+            Item::Media => Section::Media(tall),
+            Item::Sound => Section::Sound(tall),
+            Item::Brightness => Section::Brightness(displays, tall),
+            Item::Tile(_) | Item::Quick(_) => continue,
+        });
+    }
+    end_run(&mut p, &mut run, &mut row);
+    p.sections.truncate(MAX_SECTIONS);
+    p
+}
+
+/// What a quick button made a tile says under its name: on or off, the power mode it is at, nothing for the two that open
+/// something of Windows; the hotspot while on also how many devices are connected to it ("On · 2 connected").
+pub fn quick_subtitle(q: Quick, s: &QuickState, w: Words) -> String {
+    match q {
+        Quick::Power => match s.power {
+            _ if s.saver => (w.tr)("Enerji tasarrufu"),
+            Some(PowerMode::Efficiency) => (w.tr)("En iyi verimlilik"),
+            Some(PowerMode::Performance) => (w.tr)("En iyi performans"),
+            _ => (w.tr)("Dengeli"),
+        }
+        .to_string(),
+        Quick::Project | Quick::Cast => String::new(),
+        Quick::Hotspot if q.lit(s) => format!("{} · {} {}", (w.tr)("Açık"), s.hotspot_clients, (w.tr)("bağlı")),
+        _ => (w.tr)(if q.lit(s) { "Açık" } else { "Kapalı" }).to_string(),
+    }
 }
 
 /// The line that says who is using the microphone or the camera: "Mikrofon: chrome, Discord · Kamera: Zoom".
@@ -1344,10 +1741,10 @@ mod tests {
     fn the_sections_follow_what_exists_and_the_bottom_row_is_always_there() {
         assert_eq!(sections(&Shown::default()), vec![Section::Bottom]);
         let all = Shown { tiles: 3, media: true, sound: true, brightness: 1, detail: None, ..Default::default() };
-        assert_eq!(sections(&all), vec![Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(1), Section::Bottom]);
+        assert_eq!(sections(&all), vec![Section::Tiles(2, 0), Section::Media(false), Section::Sound(false), Section::Brightness(1, false), Section::Bottom]);
         // tiles go two to a row
-        assert_eq!(sections(&Shown { tiles: 1, ..Default::default() })[0], Section::Tiles(1));
-        assert_eq!(sections(&Shown { tiles: 4, ..Default::default() })[0], Section::Tiles(2));
+        assert_eq!(sections(&Shown { tiles: 1, ..Default::default() })[0], Section::Tiles(1, 0));
+        assert_eq!(sections(&Shown { tiles: 4, ..Default::default() })[0], Section::Tiles(2, 0));
     }
 
     #[test]
@@ -1358,7 +1755,7 @@ mod tests {
         let below = MEDIA_H + GAP + SOUND_H + GAP + BRIGHTNESS_H;
         // THE OUTPUTS: where the tiles and the media card were; the sound card and what is under it stay
         let outputs = Shown { detail: Some((Detail::Outputs, 6)), ..all };
-        assert_eq!(sections(&outputs), vec![Section::Detail(Detail::Outputs, above), Section::Sound, Section::Brightness(1), Section::Bottom]);
+        assert_eq!(sections(&outputs), vec![Section::Detail(Detail::Outputs, above), Section::Sound(false), Section::Brightness(1, false), Section::Bottom]);
         assert_eq!(height(&outputs), height(&all), "the panel does not grow");
         assert!(detail_height(6) <= above, "five devices and the link fit there without scrolling");
         // a list longer than the room scrolls in the same room
@@ -1366,7 +1763,7 @@ mod tests {
         // A TILE'S LIST: where the media, sound and brightness cards were; the tiles stay
         for d in [Detail::Wifi, Detail::Bluetooth, Detail::Network] {
             let open = Shown { detail: Some((d, 12)), ..all };
-            assert_eq!(sections(&open), vec![Section::Tiles(2), Section::Detail(d, below), Section::Bottom]);
+            assert_eq!(sections(&open), vec![Section::Tiles(2, 0), Section::Detail(d, below), Section::Bottom]);
             assert_eq!(height(&open), height(&all));
         }
         // TOO LITTLE ROOM to be a list (nothing is playing, one row of tiles): as tall as the rows want, up to the usable five
@@ -1379,7 +1776,7 @@ mod tests {
         assert!(detail_height(2) > TILE_H);
         // nothing above the sound card at all: the card is added (there is nothing to take the place of)
         let bare = Shown { tiles: 0, media: false, sound: true, brightness: 0, detail: Some((Detail::Outputs, 3)), ..Default::default() };
-        assert_eq!(sections(&bare), vec![Section::Detail(Detail::Outputs, detail_height(3)), Section::Sound, Section::Bottom]);
+        assert_eq!(sections(&bare), vec![Section::Detail(Detail::Outputs, detail_height(3)), Section::Sound(false), Section::Bottom]);
         // a detail whose owner is not there is not shown: no sound device, no tiles
         assert_eq!(sections(&Shown { sound: false, detail: Some((Detail::Outputs, 3)), ..all }), sections(&Shown { sound: false, ..all }));
         assert_eq!(sections(&Shown { tiles: 0, detail: Some((Detail::Wifi, 3)), ..all }), sections(&Shown { tiles: 0, ..all }));
@@ -1388,14 +1785,14 @@ mod tests {
     #[test]
     fn a_detail_grows_from_the_edge_that_stays_and_the_panel_grows_only_where_it_must() {
         let all = Shown { tiles: 3, media: true, sound: true, brightness: 1, detail: None, ..Default::default() };
-        assert_eq!(layout(&all), Layout { before: vec![Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(1)], area: None, after: vec![Section::Bottom] });
+        assert_eq!(layout(&all), Layout { before: vec![Section::Tiles(2, 0), Section::Media(false), Section::Sound(false), Section::Brightness(1, false)], area: None, after: vec![Section::Bottom] });
         // the outputs: upwards over the tiles and the media card, in their room; the panel is as tall all the way
         let outputs = Shown { detail: Some((Detail::Outputs, 6)), ..all };
         let l = layout(&outputs);
         let a = l.area.clone().unwrap();
-        assert_eq!((a.kind, a.upwards, a.covered.clone()), (Detail::Outputs, true, vec![Section::Tiles(2), Section::Media]));
+        assert_eq!((a.kind, a.upwards, a.covered.clone()), (Detail::Outputs, true, vec![Section::Tiles(2, 0), Section::Media(false)]));
         assert_eq!(a.height, a.room);
-        assert_eq!((l.before, l.after), (vec![], vec![Section::Sound, Section::Brightness(1), Section::Bottom]));
+        assert_eq!((l.before, l.after), (vec![], vec![Section::Sound(false), Section::Brightness(1, false), Section::Bottom]));
         for t in [0.0, 0.3, 1.0, 1.07, -0.05] {
             assert_eq!(a.place(t), a.room, "t {t}");
             assert_eq!(height_at(&outputs, t), height(&all), "t {t}");
@@ -1408,7 +1805,7 @@ mod tests {
         assert_eq!(a.card(-0.03), 0.0, "folding back past nothing is nothing");
         // a tile's list: downwards over the cards under the tiles
         let a = layout(&Shown { detail: Some((Detail::Bluetooth, 3)), ..all }).area.unwrap();
-        assert_eq!((a.upwards, a.covered), (false, vec![Section::Media, Section::Sound, Section::Brightness(1)]));
+        assert_eq!((a.upwards, a.covered), (false, vec![Section::Media(false), Section::Sound(false), Section::Brightness(1, false)]));
         // too little room: the place grows from the room to the card's height while it opens, and the panel with it, never past
         let quiet = Shown { tiles: 2, media: false, sound: true, brightness: 1, detail: None, ..Default::default() };
         let small = Shown { detail: Some((Detail::Outputs, 6)), ..quiet };
@@ -1430,7 +1827,7 @@ mod tests {
     fn a_detail_has_its_place_on_every_machine() {
         for bits in 0u32..(1 << 8) {
             let on = |bit: u32| bits & (1 << bit) != 0;
-            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), detail: None };
+            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), detail: None, ..Default::default() };
             for d in [Detail::Outputs, Detail::Inputs, Detail::Screens, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
                 for rows in [1usize, 2, 6, 30] {
                     let open = Shown { detail: Some((d, rows)), ..base };
@@ -1610,8 +2007,8 @@ mod tests {
 
     #[test]
     fn the_sections_stand_in_their_order_and_a_list_of_devices_covers_all_that_is_above_the_sound_card() {
-        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, detail: None };
-        assert_eq!(sections(&all), vec![Section::InUse, Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(4), Section::Bottom]);
+        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, detail: None, ..Default::default() };
+        assert_eq!(sections(&all), vec![Section::InUse, Section::Tiles(2, 0), Section::Media(false), Section::Sound(false), Section::Brightness(4, false), Section::Bottom]);
         // one card for the speaker and the microphone, one for the displays however many: the panel is no taller for them
         assert_eq!(height(&all), 2.0 * PAD + IN_USE_H + 2.0 * TILE_H + GAP + MEDIA_H + SOUND_H + BRIGHTNESS_H + BOTTOM_H + 5.0 * GAP);
         assert_eq!(height(&Shown { brightness: 1, ..all }), height(&all));
@@ -1620,13 +2017,13 @@ mod tests {
             let l = layout(&Shown { detail: Some((d, 6)), ..all });
             let a = l.area.unwrap();
             assert!(a.upwards);
-            assert_eq!(a.covered, vec![Section::InUse, Section::Tiles(2), Section::Media]);
-            assert_eq!(l.after, vec![Section::Sound, Section::Brightness(4), Section::Bottom]);
+            assert_eq!(a.covered, vec![Section::InUse, Section::Tiles(2, 0), Section::Media(false)]);
+            assert_eq!(l.after, vec![Section::Sound(false), Section::Brightness(4, false), Section::Bottom]);
         }
         // a tile's list: the line above the tiles and the tiles stay, everything under them is covered
         let l = layout(&Shown { detail: Some((Detail::Wifi, 9)), ..all });
-        assert_eq!(l.before, vec![Section::InUse, Section::Tiles(2)]);
-        assert_eq!(l.area.unwrap().covered, vec![Section::Media, Section::Sound, Section::Brightness(4)]);
+        assert_eq!(l.before, vec![Section::InUse, Section::Tiles(2, 0)]);
+        assert_eq!(l.area.unwrap().covered, vec![Section::Media(false), Section::Sound(false), Section::Brightness(4, false)]);
         assert_eq!(l.after, vec![Section::Bottom]);
         assert!(Detail::Outputs.upwards() && Detail::Inputs.upwards() && !Detail::Wifi.upwards() && !Detail::Bluetooth.upwards() && !Detail::Network.upwards());
     }
@@ -1637,13 +2034,13 @@ mod tests {
         let card = Some((Detail::Screens, screen_rows(2)));
         let all = Shown { tiles: 3, media: true, sound: true, brightness: 2, detail: card, ..Default::default() };
         let l = layout(&all);
-        assert_eq!(l.after, vec![Section::Brightness(2), Section::Bottom]);
+        assert_eq!(l.after, vec![Section::Brightness(2, false), Section::Bottom]);
         let a = l.area.unwrap();
-        assert_eq!((a.upwards, a.covered), (true, vec![Section::Tiles(2), Section::Media, Section::Sound]));
+        assert_eq!((a.upwards, a.covered), (true, vec![Section::Tiles(2, 0), Section::Media(false), Section::Sound(false)]));
         assert_eq!(height(&all), height(&Shown { detail: None, ..all }), "the panel keeps its height");
         // nothing above the brightness card: the card takes its own height
         let bare = Shown { brightness: 2, detail: card, ..Default::default() };
-        assert_eq!(sections(&bare), vec![Section::Detail(Detail::Screens, detail_height(4)), Section::Brightness(2), Section::Bottom]);
+        assert_eq!(sections(&bare), vec![Section::Detail(Detail::Screens, detail_height(4)), Section::Brightness(2, false), Section::Bottom]);
     }
 
     #[test]
@@ -1801,6 +2198,17 @@ mod tests {
     }
 
     #[test]
+    fn the_hotspots_tile_says_how_many_devices_are_on_it() {
+        let on = QuickState { hotspot: Some(true), hotspot_clients: 2, ..QuickState::default() };
+        assert_eq!(quick_subtitle(Quick::Hotspot, &on, EN), "On · 2 connected");
+        assert_eq!(quick_subtitle(Quick::Hotspot, &on, TR), "Açık · 2 bağlı");
+        assert_eq!(quick_subtitle(Quick::Hotspot, &QuickState { hotspot_clients: 0, ..on }, EN), "On · 0 connected");
+        assert_eq!(quick_subtitle(Quick::Hotspot, &QuickState { hotspot: Some(false), ..on }, EN), "Off");
+        assert_eq!(quick_subtitle(Quick::Airplane, &QuickState { airplane: Some(true), ..on }, EN), "On");
+        assert_eq!(quick_subtitle(Quick::Cast, &on, EN), "");
+    }
+
+    #[test]
     fn what_is_hidden_is_kept_once_and_in_order() {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(with_hidden(&[], "media", true), list(&["media"]));
@@ -1825,9 +2233,9 @@ mod tests {
     #[test]
     fn the_brightness_card_is_one_row_for_every_display_and_the_media_card_says_where_the_track_is() {
         let one = Shown { brightness: 1, ..Default::default() };
-        assert_eq!(sections(&one), vec![Section::Brightness(1), Section::Bottom]);
-        assert_eq!(section_height(&Section::Brightness(1)), BRIGHTNESS_H);
-        assert_eq!(section_height(&Section::Brightness(4)), BRIGHTNESS_H, "the displays share one row");
+        assert_eq!(sections(&one), vec![Section::Brightness(1, false), Section::Bottom]);
+        assert_eq!(section_height(&Section::Brightness(1, false)), BRIGHTNESS_H);
+        assert_eq!(section_height(&Section::Brightness(4, false)), BRIGHTNESS_H, "the displays share one row");
         assert_eq!(height(&Shown { brightness: 3, ..one }), height(&one));
         assert_eq!(sections(&Shown { brightness: 0, ..one }), vec![Section::Bottom]);
         // the source's line, and the time
@@ -2130,6 +2538,238 @@ mod tests {
         }
         let _ = sound_device_text(&AudioSnapshot::default(), EN);
         let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, can_seek: false, artwork: None }, EN);
+        for power in [None, Some(PowerMode::Efficiency), Some(PowerMode::Balanced), Some(PowerMode::Performance)] {
+            for saver in [false, true] {
+                for q in Quick::ALL {
+                    let _ = quick_subtitle(q, &QuickState { power, saver, focus: saver, ..QuickState::default() }, EN);
+                }
+            }
+        }
+        for i in Item::all() {
+            let _ = i.name(EN);
+        }
+    }
+}
+
+#[cfg(test)]
+mod arrangement_tests {
+    use super::*;
+
+    fn list(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    const ALL_TILES: [Tile; 4] = [Tile::Wifi, Tile::Bluetooth, Tile::Network, Tile::Battery];
+    const W: fn(Tile) -> Item = Item::Tile;
+
+    fn size_in(a: &[(Item, Size)], i: Item) -> Size {
+        a.iter().find(|(x, _)| *x == i).unwrap().1
+    }
+
+    #[test]
+    fn nothing_arranged_is_the_panels_own_order_and_plan() {
+        let a = arrangement(&[], &ALL_TILES);
+        assert_eq!(a.len(), Item::all().len());
+        assert_eq!(a.iter().map(|(i, _)| *i).collect::<Vec<_>>(), Item::all());
+        assert!(a.iter().all(|(i, s)| *s == i.default_size()));
+        // the plan of everything is the panel's own sections, two tiles of two cells to a row, the quick buttons in the bottom row
+        let p = plan(&a, &|_| true, &|_| true, 2);
+        let own = Shown { in_use: true, tiles: 4, media: true, sound: true, brightness: 2, ..Default::default() };
+        assert_eq!(p.sections, base(&own));
+        assert_eq!(p.runs, vec![vec![Row(vec![(W(Tile::Wifi), 2), (W(Tile::Bluetooth), 2)]), Row(vec![(W(Tile::Network), 2), (W(Tile::Battery), 2)])]]);
+        assert_eq!(p.bottom, Quick::ALL);
+    }
+
+    #[test]
+    fn the_last_of_an_odd_number_of_tiles_takes_its_row_until_something_is_arranged() {
+        let machine = [Tile::Wifi, Tile::Bluetooth, Tile::Network];
+        let a = arrangement(&[], &machine);
+        assert_eq!(size_in(&a, W(Tile::Network)), Size::Cells(4));
+        let p = plan(&a, &|i| !matches!(i, Item::Tile(Tile::Battery) | Item::Media | Item::InUse), &|_| false, 1);
+        assert_eq!(p.sections, base(&Shown { tiles: 3, sound: true, brightness: 1, ..Default::default() }));
+        assert_eq!(p.runs[0][1], Row(vec![(W(Tile::Network), 4)]));
+        // once arranged, the sizes are the user's
+        let b = arrangement(&list(&["wifi"]), &machine);
+        assert_eq!(size_in(&b, W(Tile::Network)), Size::Cells(2));
+    }
+
+    #[test]
+    fn a_pc_without_wifi_keeps_the_network_first_until_it_is_moved() {
+        let machine = [Tile::Network, Tile::Bluetooth];
+        let a = arrangement(&[], &machine);
+        let tiles: Vec<Item> = a.iter().map(|(i, _)| *i).filter(|i| matches!(i, Item::Tile(_))).collect();
+        assert_eq!(tiles[..2], [W(Tile::Network), W(Tile::Bluetooth)]);
+    }
+
+    #[test]
+    fn the_saved_list_gives_the_order_and_the_sizes_and_new_items_find_their_place() {
+        let a = arrangement(&list(&["media:tall", "wifi:w3", "quick.focus:w1", "sound"]), &ALL_TILES);
+        let keys: Vec<&str> = a.iter().map(|(i, _)| i.key()).collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        // the line was not named and has nothing before it in the panel's own order: it stays first
+        assert_eq!(keys[..3], ["inuse", "media", "wifi"]);
+        assert!(at("wifi") < at("quick.focus") && at("quick.focus") < at("sound"));
+        assert_eq!(size_in(&a, Item::Media), Size::Tall);
+        assert_eq!(size_in(&a, W(Tile::Wifi)), Size::Cells(3));
+        assert_eq!(size_in(&a, Item::Quick(Quick::Focus)), Size::Cells(1));
+        // bluetooth was not named: it comes right after wifi, as in the panel's own order
+        assert_eq!(at("bluetooth"), at("wifi") + 1);
+        assert_eq!(a.len(), Item::all().len());
+        // unknown names, repeats and sizes an item cannot be are passed over
+        let b = arrangement(&list(&["nonsense", "wifi:w1", "wifi:w4", "inuse:tall", "media:w9"]), &ALL_TILES);
+        assert_eq!(size_in(&b, W(Tile::Wifi)), Size::Cells(2));
+        assert_eq!(size_in(&b, Item::InUse), Size::Cells(4));
+        assert_eq!(size_in(&b, Item::Media), Size::Cells(4));
+        assert_eq!(b.len(), Item::all().len());
+        // the names an arrangement saved before the grid had four cells still read: half a row and the whole row, a tall card
+        let old = arrangement(&list(&["wifi:large", "bluetooth:normal", "quick.airplane:normal", "media:large"]), &ALL_TILES);
+        assert_eq!(size_in(&old, W(Tile::Wifi)), Size::Cells(4));
+        assert_eq!(size_in(&old, W(Tile::Bluetooth)), Size::Cells(2));
+        assert_eq!(size_in(&old, Item::Quick(Quick::Airplane)), Size::Cells(2));
+        assert_eq!(size_in(&old, Item::Media), Size::Tall);
+    }
+
+    #[test]
+    fn what_is_saved_reads_back_as_the_same_arrangement() {
+        let a = resized(&moved(&arrangement(&[], &ALL_TILES), Item::Media, Item::InUse), Item::Quick(Quick::Airplane));
+        let a = with_size(&a, Item::Sound, Size::Tall);
+        let saved = saved_form(&a);
+        assert!(saved.contains(&"quick.airplane:w1".to_string()));
+        assert!(saved.contains(&"sound:tall".to_string()));
+        assert!(saved.contains(&"wifi".to_string()), "a usual size is saved as the name alone");
+        assert_eq!(arrangement(&saved, &ALL_TILES), a);
+    }
+
+    #[test]
+    fn a_dragged_item_lands_after_one_below_it_and_before_one_above_it() {
+        let a = arrangement(&[], &ALL_TILES);
+        let order = |v: &[(Item, Size)]| v.iter().take(4).map(|(i, _)| i.key()).collect::<Vec<_>>();
+        assert_eq!(order(&a), ["inuse", "wifi", "bluetooth", "network"]);
+        assert_eq!(order(&moved(&a, Item::InUse, W(Tile::Bluetooth))), ["wifi", "bluetooth", "inuse", "network"]);
+        assert_eq!(order(&moved(&a, W(Tile::Network), W(Tile::Wifi))), ["inuse", "network", "wifi", "bluetooth"]);
+        assert_eq!(moved(&a, Item::Media, Item::Media), a);
+    }
+
+    #[test]
+    fn a_quick_button_dropped_on_the_bottom_row_goes_there_round_and_one_dragged_out_of_it_joins_the_grid() {
+        let a = with_size(&arrangement(&[], &ALL_TILES), Item::Quick(Quick::Airplane), Size::Cells(2));
+        let (airplane, dark, cast) = (Item::Quick(Quick::Airplane), Item::Quick(Quick::Dark), Item::Quick(Quick::Cast));
+        // onto a round button: round, in that button's place
+        let b = dropped(&a, airplane, Some(dark), true);
+        assert_eq!(size_in(&b, airplane), Size::Small);
+        let p = plan(&b, &|_| true, &|_| true, 1);
+        assert_eq!(p.bottom[0], Quick::Airplane, "it stands where the button it was dropped on stood");
+        // past the last round button: the last of them
+        let c = dropped(&a, airplane, None, true);
+        assert_eq!(size_in(&c, airplane), Size::Small);
+        assert_eq!(*plan(&c, &|_| true, &|_| true, 1).bottom.last().unwrap(), Quick::Airplane);
+        // a round button dragged onto a tile: one cell of the grid, where the tile was
+        let d = dropped(&b, cast, Some(W(Tile::Wifi)), false);
+        assert_eq!(size_in(&d, cast), Size::Cells(1));
+        assert_eq!(plan(&d, &|_| true, &|_| true, 1).runs[0][0].0[0], (cast, 1));
+        // a tile dropped on the bottom row stays as it was; a tile dropped on a tile just moves
+        assert_eq!(dropped(&a, W(Tile::Wifi), Some(dark), true), a);
+        let e = dropped(&a, W(Tile::Network), Some(W(Tile::Wifi)), false);
+        assert_eq!(e, moved(&a, W(Tile::Network), W(Tile::Wifi)));
+    }
+
+    #[test]
+    fn sizes_go_round_and_each_item_has_its_own() {
+        let dark = Item::Quick(Quick::Dark);
+        assert_eq!(dark.next_size(Size::Small), Size::Cells(1));
+        assert_eq!(dark.next_size(Size::Cells(4)), Size::Small);
+        assert_eq!(W(Tile::Wifi).next_size(Size::Cells(2)), Size::Cells(3));
+        assert_eq!(Item::InUse.next_size(Size::Cells(4)), Size::Cells(4));
+        for i in Item::all() {
+            assert!(i.sizes().contains(&i.default_size()), "{i:?}");
+            assert_eq!(Item::of_key(i.key()), Some(i));
+            for s in i.sizes() {
+                assert_eq!(Size::of_key(i, &s.key()), Some(*s), "{i:?} {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_grip_snaps_to_the_cells_as_it_is_dragged() {
+        let row = 336.0;
+        let (wifi, dark, media) = (W(Tile::Wifi), Item::Quick(Quick::Dark), Item::Media);
+        // a tile: one cell wider for each cell's width (a quarter of the row) to the right, narrower back, no further either way
+        assert_eq!(resized_by(wifi, Size::Cells(2), 30.0, 0.0, row), Size::Cells(2), "a small move snaps back");
+        assert_eq!(resized_by(wifi, Size::Cells(2), 90.0, 0.0, row), Size::Cells(3));
+        assert_eq!(resized_by(wifi, Size::Cells(2), 170.0, 0.0, row), Size::Cells(4));
+        assert_eq!(resized_by(wifi, Size::Cells(2), 400.0, 0.0, row), Size::Cells(4));
+        assert_eq!(resized_by(wifi, Size::Cells(4), -90.0, 0.0, row), Size::Cells(3));
+        assert_eq!(resized_by(wifi, Size::Cells(2), -400.0, 0.0, row), Size::Cells(2), "a tile is never less than two cells");
+        assert_eq!(resized_by(wifi, Size::Cells(2), 0.0, -300.0, row), Size::Cells(2), "up and down do nothing to a tile");
+        // a quick button in the grid: one cell is as small as a grip makes it (only a drop on the bottom row makes it round)
+        assert_eq!(resized_by(dark, Size::Cells(1), -90.0, 0.0, row), Size::Cells(1));
+        assert_eq!(resized_by(dark, Size::Cells(1), -400.0, 0.0, row), Size::Cells(1));
+        assert_eq!(resized_by(dark, Size::Cells(1), 90.0, 0.0, row), Size::Cells(2));
+        assert_eq!(resized_by(dark, Size::Cells(1), 260.0, 0.0, row), Size::Cells(4));
+        // a card: up makes it tall, down short again; sideways does nothing
+        assert_eq!(resized_by(media, Size::Cells(4), 0.0, -45.0, row), Size::Tall);
+        assert_eq!(resized_by(media, Size::Tall, 0.0, 45.0, row), Size::Cells(4));
+        assert_eq!(resized_by(media, Size::Cells(4), 200.0, 0.0, row), Size::Cells(4));
+        assert_eq!(resized_by(Item::InUse, Size::Cells(4), 0.0, -200.0, row), Size::Cells(4));
+        let a = arrangement(&[], &ALL_TILES);
+        assert_eq!(size_in(&with_size(&a, media, Size::Tall), media), Size::Tall);
+        assert_eq!(with_size(&a, Item::InUse, Size::Tall), a, "a size the item cannot be is not taken");
+    }
+
+    #[test]
+    fn tiles_fill_rows_of_four_cells_and_a_card_ends_the_run() {
+        let a = vec![
+            (W(Tile::Wifi), Size::Cells(2)),
+            (Item::Quick(Quick::Focus), Size::Cells(1)),
+            (Item::Quick(Quick::NightLight), Size::Cells(1)),
+            (W(Tile::Bluetooth), Size::Cells(3)),
+            (Item::Quick(Quick::Airplane), Size::Cells(2)),
+            (Item::Media, Size::Tall),
+            (W(Tile::Network), Size::Cells(4)),
+            (Item::Quick(Quick::Dark), Size::Small),
+            (Item::Sound, Size::Tall),
+            (Item::Brightness, Size::Tall),
+        ];
+        let p = plan(&a, &|_| true, &|i| i != Item::Brightness, 3);
+        assert_eq!(p.sections, vec![Section::Tiles(3, 0), Section::Media(true), Section::Tiles(1, 1), Section::Sound(true), Section::Brightness(3, false)]);
+        assert_eq!(
+            p.runs[0],
+            vec![
+                Row(vec![(W(Tile::Wifi), 2), (Item::Quick(Quick::Focus), 1), (Item::Quick(Quick::NightLight), 1)]),
+                // three cells and then two: the two do not fit beside the three, and start the next row
+                Row(vec![(W(Tile::Bluetooth), 3)]),
+                Row(vec![(Item::Quick(Quick::Airplane), 2)]),
+            ]
+        );
+        assert_eq!(p.runs[1], vec![Row(vec![(W(Tile::Network), 4)])]);
+        assert_eq!(p.bottom, [Quick::Dark]);
+        assert_eq!(p.run_of(W(Tile::Network)), Some(1));
+        assert_eq!(p.run_of(Item::Media), None);
+        // what is not there is left out, and the rows close up
+        let p = plan(&a, &|i| i != W(Tile::Wifi), &|_| true, 3);
+        assert_eq!(p.runs[0][0], Row(vec![(Item::Quick(Quick::Focus), 1), (Item::Quick(Quick::NightLight), 1)]));
+    }
+
+    #[test]
+    fn a_tiles_list_opens_under_its_own_run_and_tall_cards_are_taller() {
+        let a = vec![(W(Tile::Wifi), Size::Cells(2)), (Item::Media, Size::Tall), (W(Tile::Bluetooth), Size::Cells(2)), (Item::Sound, Size::Cells(4))];
+        let p = plan(&a, &|_| true, &|_| true, 1);
+        let order = Some(Order::of(&p.sections));
+        let shown = Shown { tiles: 2, media: true, sound: true, order, ..Default::default() };
+        // bluetooth's list opens under the second run, over the sound card only
+        let l = layout(&Shown { detail: Some((Detail::Bluetooth, 3)), detail_run: p.run_of(W(Tile::Bluetooth)).unwrap(), ..shown });
+        assert_eq!(l.before, vec![Section::Tiles(1, 0), Section::Media(true), Section::Tiles(1, 1)]);
+        assert_eq!(l.area.unwrap().covered, vec![Section::Sound(false)]);
+        // wifi's under the first, over the rest
+        let l = layout(&Shown { detail: Some((Detail::Wifi, 3)), detail_run: 0, ..shown });
+        assert_eq!(l.area.unwrap().covered, vec![Section::Media(true), Section::Tiles(1, 1), Section::Sound(false)]);
+        // the outputs over everything above the sound card
+        let l = layout(&Shown { detail: Some((Detail::Outputs, 3)), ..shown });
+        assert_eq!(l.after, vec![Section::Sound(false), Section::Bottom]);
+        assert!(section_height(&Section::Media(true)) > section_height(&Section::Media(false)));
+        assert!(section_height(&Section::Sound(true)) > section_height(&Section::Sound(false)));
+        assert!(section_height(&Section::Brightness(3, true)) > section_height(&Section::Brightness(2, true)));
+        assert_eq!(height(&shown), 2.0 * PAD + 2.0 * TILE_H + MEDIA_TALL_H + SOUND_H + BOTTOM_H + 4.0 * GAP);
     }
 }
 

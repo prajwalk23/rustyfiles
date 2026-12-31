@@ -2318,6 +2318,10 @@ pub struct Settings {
     /// The parts of our control centre the user hid (Settings > Dock): names of `dock::cc_model::PARTS` (a tile, a card, the row of
     /// quick buttons) and of single quick buttons (`Quick::key`). Empty: everything the machine has is shown.
     pub dock_cc_hidden: Vec<String>,
+    /// The order and the sizes of our control centre's parts, as the user arranged them in the panel's edit mode (the button with the
+    /// sliders): names of `dock::cc_model::Item` in their order, each with `:small`, `:normal` or `:large` where that is not its usual
+    /// size (`cc_model::arrangement` reads it, `saved_form` writes it). Empty: the panel's own order, everything at its usual size.
+    pub dock_cc_layout: Vec<String>,
     /// The dock's clock opens our own calendar panel (on). Off: the old behaviour, it sends Win+N (Windows' notification centre and calendar).
     pub dock_own_calendar: bool,
     /// Show ISO week numbers beside the rows of the dock's own month grid.
@@ -3329,6 +3333,7 @@ impl Default for Settings {
             dock_volume_right_click_menu: false,
             dock_cc_windows_button: false,
             dock_cc_hidden: Vec::new(),
+            dock_cc_layout: Vec::new(),
             dock_own_calendar: true,
             dock_calendar_weeks: false,
             dock_own_notifications: true,

@@ -1,4 +1,4 @@
-# Velopack 1.2.161, vendored with three changes
+# Velopack 1.2.161, vendored with these changes
 
 This is the `velopack` crate 1.2.161 from crates.io (MIT, https://github.com/velopack/velopack), used through
 `[patch.crates-io]` in the workspace's Cargo.toml.
@@ -14,6 +14,13 @@ if Velopack lets the TLS roots be chosen by then).
 The second change, in `src/manager.rs` (`download_and_apply_delta_updates`): each delta package's download progress is
 passed on into the overall progress (0-70 %) instead of `None`. A single delta showed 0 % until it had arrived, minutes on a slow
 line (a Discord report: "stuck at 0% for ~10 minutes, then suddenly ready").
+
+**The shared agent gives up and starts afresh (2026-12-31).** `src/download.rs` keeps one agent for the process (issue 3752), and
+it had no timeout: a copy that had run for about 20 hours could not check any more until it was restarted, while GitHub answered
+the same requests in 3 s. The shared agent now waits at most 10 s for a connection and 10 s for an answer to begin (a download's
+body is not limited), and a request that fails lets the agent and its pooled connections go, so the next request makes new ones.
+rustyfiles asks a failed check once more at once (`installer.rs`, `again_unless_rate_limited`).
+`download::a_request_that_fails_lets_the_shared_agent_go` covers it without a network.
 
 The third change is also in `src/download.rs`. Requests say rustyfiles in the User-Agent header. A refused answer keeps the reason from its body instead of showing only the status code (rustyfiles issue 2240).
 

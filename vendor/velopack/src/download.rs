@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,7 @@ where
             req = req.header(&header.Name, &header.Value);
         }
     }
-    let mut response = req.call()?;
+    let mut response = req.call().map_err(failed)?;
     if !response.status().is_success() {
         return Err(status_error(response.status().as_u16(), &response.body_mut().read_to_string().unwrap_or_default()));
     }
@@ -67,7 +68,7 @@ where
     let mut last_progress = 0;
 
     loop {
-        let size = reader.read(&mut buffer)?; // Explicitly propagate errors
+        let size = reader.read(&mut buffer).inspect_err(|_| forget_shared_agent())?; // Explicitly propagate errors
         if size == 0 {
             break; // End of stream
         }
@@ -99,9 +100,9 @@ pub fn download_url_as_string(url: &str, options: Option<&HttpOptions>) -> Resul
             req = req.header(&header.Name, &header.Value);
         }
     }
-    let mut response = req.call()?;
+    let mut response = req.call().map_err(failed)?;
     let status = response.status().as_u16();
-    let body = response.body_mut().read_to_string()?;
+    let body = response.body_mut().read_to_string().map_err(failed)?;
     if status >= 400 {
         return Err(status_error(status, &body));
     }
@@ -129,16 +130,41 @@ fn server_message(body: &str) -> Option<String> {
     Some(message.chars().take(200).collect())
 }
 
+// rustyfiles (issue 3752): a check downloads the release feed of every release, one after another. Building a new agent for each
+// of them paid for a new TLS handshake every time; one agent for the process keeps its connection pool, and clones of an agent
+// share that pool.
+//
+// rustyfiles (2026-12-31): that agent had no timeout at all, and it lived as long as the program. A copy that had run for about 20
+// hours could no longer check ("GitHub did not answer within 20 seconds") while GitHub answered the same requests in 3 s, and a
+// restart made the check work again: a request of that agent had stopped answering and nothing ever gave up on it. Now the shared
+// agent waits at most `CONNECT_TIMEOUT` for a connection and `ANSWER_TIMEOUT` for the answer to begin (a large download's body is
+// not limited), and a request that fails on the way lets the agent go with its pool ([`forget_shared_agent`]), so the next request
+// starts with new connections: the program puts itself right without a restart.
+static SHARED: Mutex<Option<ureq::Agent>> = Mutex::new(None);
+/// How many times the shared agent was let go (the tests read it).
+static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn get_download_agent(options: Option<&HttpOptions>) -> Result<ureq::Agent, Error> {
-    // rustyfiles (issue 3752): a check downloads the release feed of every release, one after another. Building a new
-    // agent here for each of them paid for a new TLS handshake every time; one agent for the process keeps its
-    // connection pool, and clones of an agent share that pool.
-    static SHARED: OnceLock<ureq::Agent> = OnceLock::new();
     let timeout_ms = options.map(|o| o.TimeoutMilliseconds).unwrap_or(0);
     if timeout_ms == 0 {
-        return Ok(SHARED.get_or_init(|| build_download_agent(0)).clone());
+        let mut shared = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+        return Ok(shared.get_or_insert_with(|| build_download_agent(0)).clone());
     }
     Ok(build_download_agent(timeout_ms))
+}
+
+/// rustyfiles: lets the shared agent go with its pooled connections; the next request builds a new one (see [`SHARED`]).
+fn forget_shared_agent() {
+    *SHARED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    FORGOTTEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// rustyfiles: a request's error, after letting the shared agent go (see [`SHARED`]).
+fn failed(e: ureq::Error) -> Error {
+    forget_shared_agent();
+    e.into()
 }
 
 fn build_download_agent(timeout_ms: u64) -> ureq::Agent {
@@ -152,8 +178,23 @@ fn build_download_agent(timeout_ms: u64) -> ureq::Agent {
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
     if timeout_ms > 0 {
         config = config.timeout_global(Some(Duration::from_millis(timeout_ms)));
+    } else {
+        // (the shared agent: see SHARED)
+        config = config.timeout_connect(Some(CONNECT_TIMEOUT)).timeout_recv_response(Some(ANSWER_TIMEOUT));
     }
     config.build().into()
+}
+
+#[test]
+fn a_request_that_fails_lets_the_shared_agent_go() {
+    let _ = get_download_agent(None).unwrap();
+    let before = FORGOTTEN.load(Ordering::Relaxed);
+    // (nothing listens on the discard port of this machine: the connection is refused at once)
+    assert!(download_url_as_string("http://127.0.0.1:9/", None).is_err());
+    assert!(FORGOTTEN.load(Ordering::Relaxed) > before, "the next request starts with new connections");
+    // and the next request gets an agent again
+    assert!(get_download_agent(None).is_ok());
+    assert!(SHARED.lock().unwrap().is_some());
 }
 
 #[test]

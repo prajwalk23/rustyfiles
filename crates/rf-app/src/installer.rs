@@ -492,6 +492,20 @@ fn is_rate_limit(error: &str) -> bool {
     error.to_ascii_lowercase().contains("rate limit")
 }
 
+/// Runs `ask`, and once more at once when it failed for any reason but GitHub's rate limit. A copy that had run for about 20 hours
+/// could not check any more until it was restarted (2026-12-31): a connection of the update client had gone bad. The client now
+/// gives up on such a request within seconds and lets its connections go (`vendor/velopack`, download.rs), so the second ask is
+/// made on new ones and the check puts itself right. After a rate limit a second ask would only spend another of the hour's requests.
+fn again_unless_rate_limited<T, E: std::fmt::Display>(mut ask: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    match ask() {
+        Err(e) if !is_rate_limit(&e.to_string()) => {
+            log::info!("update: the check failed ({e}); asking once more, on new connections");
+            ask()
+        }
+        done => done,
+    }
+}
+
 /// The wait still left after a rate limit answer at `limited_at`. Pure.
 fn rate_limit_left(limited_at: Option<std::time::Instant>, now: std::time::Instant) -> Option<Duration> {
     let left = RATE_LIMIT_WAIT.checked_sub(now.duration_since(limited_at?))?;
@@ -548,7 +562,7 @@ fn check_with(download: bool, quiet: bool) {
         set(State::Checking);
     }
     let asking = um.clone();
-    match within(CHECK_TIMEOUT, move || asking.check_for_updates()) {
+    match within(CHECK_TIMEOUT, move || again_unless_rate_limited(|| asking.check_for_updates())) {
         Some(Ok(UpdateCheck::UpdateAvailable(info)))
             if waiting.as_ref().is_some_and(|ready| !newer_than_waiting(&info.TargetFullRelease.Version, &ready.Version)) =>
         {
@@ -925,7 +939,38 @@ mod tests {
         }
     }
 
-    use super::{DAY_MS, RATE_LIMIT_WAIT, State, progress_state, build_stamp, donate_answered, donate_due, is_beta, is_rate_limit, rate_limit_left, star_due, asks_at_first_start, ticks_dialogs, window_counts_as_a_start, within};
+    use super::{DAY_MS, again_unless_rate_limited, RATE_LIMIT_WAIT, State, progress_state, build_stamp, donate_answered, donate_due, is_beta, is_rate_limit, rate_limit_left, star_due, asks_at_first_start, ticks_dialogs, window_counts_as_a_start, within};
+
+    #[test]
+    fn a_failed_check_is_asked_once_more_but_not_after_a_rate_limit() {
+        // a connection that had gone bad: the second ask, on new connections, is the answer
+        let mut asked = 0;
+        let r: Result<u8, String> = again_unless_rate_limited(|| {
+            asked += 1;
+            if asked == 1 { Err("timed out waiting for the answer".into()) } else { Ok(7) }
+        });
+        assert_eq!((r, asked), (Ok(7), 2));
+        // a second failure is the answer the card shows
+        let mut asked = 0;
+        let r: Result<u8, String> = again_unless_rate_limited(|| {
+            asked += 1;
+            Err("timed out".into())
+        });
+        assert_eq!((r.is_err(), asked), (true, 2));
+        // the rate limit is not asked again, and an answer is not either
+        let mut asked = 0;
+        let r: Result<u8, String> = again_unless_rate_limited(|| {
+            asked += 1;
+            Err("http status: 403: API rate limit exceeded".into())
+        });
+        assert_eq!((r.is_err(), asked), (true, 1));
+        let mut asked = 0;
+        let r: Result<u8, String> = again_unless_rate_limited(|| {
+            asked += 1;
+            Ok(1)
+        });
+        assert_eq!((r, asked), (Ok(1), 1));
+    }
 
     #[test]
     fn the_first_question_ticks_the_open_save_dialogs_unless_the_user_turned_them_off() {

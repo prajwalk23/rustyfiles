@@ -20,8 +20,8 @@
 //!
 //! AND, what the panel still lacked beside Windows' quick settings and macOS's Control Centre: a line at the top that says which programs are using
 //! the microphone or the camera now (`rf_win::sysstatus::inuse`; nothing while nobody is); a row of QUICK BUTTONS under the tiles
-//! (`cc_model::Quick`: dark mode, keep awake and the power mode switch something themselves, the others open the page or panel of
-//! Windows that does); a MICROPHONE card under the sound card (level, mute, and a list of the input devices that opens out like
+//! (`cc_model::Quick`: dark mode, keep awake, the power mode, night light, "Do not disturb", airplane mode and the mobile hotspot
+//! switch something themselves; "project" and "cast" open Windows' panel or page; a right click opens a button's page); a MICROPHONE card under the sound card (level, mute, and a list of the input devices that opens out like
 //! the outputs'). EVERY PART CAN BE HIDDEN (Settings > Dock, `dock_cc_hidden`; the button with the sliders in the bottom row
 //! leads there), so the panel can be as small as one card.
 //!
@@ -196,8 +196,9 @@ enum Ev {
     Mic(audio::AudioSnapshot),
     /// The output devices and the programs that play on them, with their levels (read while the mixer is out).
     Mixer(Vec<MixerDevice>),
-    /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
-    Seen(InUse, bool, Option<PowerMode>),
+    /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode, and
+    /// the switches of the quick buttons Windows keeps.
+    Seen(InUse, bool, Option<PowerMode>, Switches),
     Wifi(WifiSnapshot),
     Bluetooth(BluetoothSnapshot),
     Battery(BatterySnapshot),
@@ -212,6 +213,52 @@ struct Live {
     _bluetooth: Subscription,
     _battery: Option<Subscription>,
     brightness: brightness::Screens,
+}
+
+/// What the quick buttons that switch something Windows keeps read (see `cc_model::QuickState`): night light, airplane mode and the
+/// hotspot (`None` where Windows does not answer for it here), and "Do not disturb".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Switches {
+    night: Option<bool>,
+    airplane: Option<bool>,
+    hotspot: Option<bool>,
+    focus: bool,
+}
+
+impl Switches {
+    /// Read from Windows (blocks a moment: a worker thread, never the interface's).
+    fn read() -> Switches {
+        use rf_win::sysstatus::{airplane, hotspot, nightlight};
+        Switches { night: nightlight::is_on(), airplane: airplane::is_on(), hotspot: hotspot::is_on(), focus: !rf_win::toasts::mute::banners_enabled() }
+    }
+
+    fn of(s: &QuickState) -> Switches {
+        Switches { night: s.night, airplane: s.airplane, hotspot: s.hotspot, focus: s.focus }
+    }
+
+    /// `fresh` with the switch of `q` as it is in `self`: a reading taken while that switch's press is still being written does
+    /// not take the pressed state back.
+    fn keeping(self, q: Quick, fresh: Switches) -> Switches {
+        match q {
+            Quick::NightLight => Switches { night: self.night, ..fresh },
+            Quick::Airplane => Switches { airplane: self.airplane, ..fresh },
+            Quick::Hotspot => Switches { hotspot: self.hotspot, ..fresh },
+            Quick::Focus => Switches { focus: self.focus, ..fresh },
+            _ => fresh,
+        }
+    }
+}
+
+/// The user pressed one of those buttons: writes `on` for its switch (blocks: on a thread of its own). True when Windows took it.
+fn write_switch(q: Quick, on: bool) -> bool {
+    use rf_win::sysstatus::{airplane, hotspot, nightlight};
+    match q {
+        Quick::NightLight => nightlight::set(on),
+        Quick::Airplane => airplane::set(on),
+        Quick::Hotspot => hotspot::set(on),
+        Quick::Focus => rf_win::toasts::mute::set_banners_enabled(!on),
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -254,6 +301,10 @@ pub struct CcView {
     /// Windows' dark mode and power mode as last read (a press on their buttons changes them here at once).
     dark: bool,
     power: Option<PowerMode>,
+    /// The switches of the quick buttons Windows keeps, as last read (a press changes them here at once), and the buttons whose
+    /// press is still being written (readings leave their switch alone meanwhile: the hotspot takes seconds to start).
+    switches: Switches,
+    quick_busy: Vec<Quick>,
     wifi: Option<WifiSnapshot>,
     bluetooth: Option<BluetoothSnapshot>,
     battery: Option<BatterySnapshot>,
@@ -376,6 +427,8 @@ impl CcView {
             in_use: InUse::default(),
             dark: false,
             power: None,
+            switches: Switches::default(),
+            quick_busy: Vec::new(),
             wifi: None,
             bluetooth: None,
             battery: None,
@@ -512,7 +565,22 @@ impl CcView {
     }
 
     fn quick_state(&self) -> QuickState {
-        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power, saver: self.battery.is_some_and(|b| b.saver) }
+        let s = self.switches;
+        QuickState {
+            dark: self.dark,
+            awake: toggles::is_awake(),
+            power: self.power,
+            saver: self.battery.is_some_and(|b| b.saver),
+            night: s.night,
+            airplane: s.airplane,
+            hotspot: s.hotspot,
+            focus: s.focus,
+        }
+    }
+
+    /// A reading of the quick buttons' switches, less those whose press is still being written.
+    fn take_switches(&mut self, fresh: Switches) {
+        self.switches = self.quick_busy.iter().fold(fresh, |s, q| self.switches.keeping(*q, s));
     }
 
     /// The quick buttons the row shows now (`cc_model::quick_buttons`).
@@ -1006,8 +1074,8 @@ impl CcView {
         // of them again every few seconds while the panel is open
         let seen = cx.spawn(async move |this, cx| {
             loop {
-                let read = cx.background_executor().spawn(async { (inuse::read(), toggles::is_dark(), toggles::power_mode()) }).await;
-                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2), cx)).is_err() {
+                let read = cx.background_executor().spawn(async { (inuse::read(), toggles::is_dark(), toggles::power_mode(), Switches::read()) }).await;
+                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2, read.3), cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(IN_USE_POLL).await;
@@ -1096,10 +1164,11 @@ impl CcView {
                     }
                 }
             }
-            Ev::Seen(using, dark, power) => {
+            Ev::Seen(using, dark, power, switches) => {
                 self.in_use = using;
                 self.dark = dark;
                 self.power = power;
+                self.take_switches(switches);
             }
             // (Windows has said what was pressed for: the pressed state has done its work)
             Ev::Wifi(w) => {
@@ -1155,10 +1224,45 @@ impl CcView {
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
     }
 
-    /// A press on a quick button: the three that switch something do it (and show it at once); the others open their page or
-    /// panel of Windows, and the panel goes.
+    /// A press on a quick button: the ones that switch something do it (and show it at once); "project" and "cast", and a switch
+    /// Windows does not answer for here, open their panel or page of Windows, and the panel goes.
     fn press_quick(&mut self, q: Quick, cx: &mut Context<Self>) {
         if !self.shown || self.closing {
+            return;
+        }
+        let state = self.quick_state();
+        if let Some(on) = q.flips_to(&state) {
+            if self.quick_busy.contains(&q) {
+                return;
+            }
+            self.switches = Switches::of(&q.with(state, on));
+            self.quick_busy.push(q);
+            // (written on a thread of its own: starting the hotspot takes seconds, and no answer from Windows is waited for here;
+            // the switches are read again once it is done, so a write Windows refused shows as it is)
+            let (tx, rx) = futures::channel::oneshot::channel::<Switches>();
+            let spawned = std::thread::Builder::new().name("rf-quick-switch".into()).spawn(move || {
+                if !write_switch(q, on) {
+                    log::warn!("control centre: {q:?} was not switched {}", if on { "on" } else { "off" });
+                }
+                let _ = tx.send(Switches::read());
+            });
+            if spawned.is_err() {
+                self.quick_busy.retain(|b| *b != q);
+                self.switches = Switches::of(&state);
+            } else {
+                cx.spawn(async move |this, cx| {
+                    let read = rx.await.ok();
+                    let _ = this.update(cx, |me, cx| {
+                        me.quick_busy.retain(|b| *b != q);
+                        if let Some(read) = read {
+                            me.take_switches(read);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            cx.notify();
             return;
         }
         match q {
@@ -1190,14 +1294,21 @@ impl CcView {
                 cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
                 return;
             }
-            Quick::NightLight | Quick::Focus | Quick::Airplane | Quick::Cast => {
-                if let Some(page) = q.page() {
+            Quick::NightLight | Quick::Focus | Quick::Airplane | Quick::Hotspot | Quick::Cast => {
+                if let Some(page) = q.page_at(&state) {
                     self.open_settings(page, cx);
                 }
                 return;
             }
         }
         cx.notify();
+    }
+
+    /// A right click on a quick button: its page of Windows, as Windows' own quick settings have it.
+    fn quick_page(&mut self, q: Quick, cx: &mut Context<Self>) {
+        if let Some(page) = q.page() {
+            self.open_settings(page, cx);
+        }
     }
 
     /// The button with the sliders: Settings > Dock, where the panel's parts are shown and hidden. The panel goes.
@@ -2476,7 +2587,8 @@ impl CcView {
             let stop = self.stop("cc-quick", q as usize, cx);
             left = left.child(
                 self.round_button(("cc-quick", q as usize), q.icon(&state), size, q.lit(&state), look, (Some(&stop), Some(q.tip(&state, words))))
-                    .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.quick_page(q, cx))),
             );
         }
         let (focus, snip_focus, edit_focus) = (self.stop("cc-gear", 0, cx), self.stop("cc-snip", 0, cx), self.stop("cc-edit", 0, cx));

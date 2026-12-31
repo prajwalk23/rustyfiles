@@ -555,8 +555,12 @@ pub fn bottom_buttons(count: usize, room: f32) -> (f32, f32) {
 
 // ------------------------------------------------------------------ the quick buttons, and what can be hidden
 
-/// One of the quick buttons of the bottom row. Three switch something themselves (Windows' dark mode, keeping the PC awake, the power mode);
-/// the others open the page or the panel of Windows that does (Windows has no switch a program may press for them).
+/// One of the quick buttons of the bottom row. Most switch something themselves: Windows' dark mode, keeping the PC awake, the power
+/// mode, night light, "Do not disturb", airplane mode and the mobile hotspot (the last three asked of Windows the way its own quick
+/// settings ask: `rf_win::sysstatus::{nightlight, airplane, hotspot}`, `rf_win::toasts::mute`). "Project" opens Windows' own panel,
+/// and "Cast" Windows' page, as Windows has no switch a program may press for them. A switch Windows does not answer for on this PC
+/// (no night light record, no radio manager, a connection that cannot be shared) opens its page instead. A right click on a button
+/// opens its page (Windows' own quick settings do the same).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
     Dark,
@@ -565,11 +569,12 @@ pub enum Quick {
     NightLight,
     Focus,
     Airplane,
+    Hotspot,
     Project,
     Cast,
 }
 
-/// What the three switching buttons are at now.
+/// What the switching buttons are at now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct QuickState {
     pub dark: bool,
@@ -579,10 +584,16 @@ pub struct QuickState {
     /// Windows' energy saver (battery saver before it) is on. It holds the power mode at best power efficiency: a mode asked for
     /// then is taken and at once undone, and Windows' own Settings do not let the mode be changed while it is on.
     pub saver: bool,
+    /// Night light, airplane mode, the mobile hotspot: `None` where Windows does not answer for it here (the button opens its page).
+    pub night: Option<bool>,
+    pub airplane: Option<bool>,
+    pub hotspot: Option<bool>,
+    /// "Do not disturb" is on.
+    pub focus: bool,
 }
 
 impl Quick {
-    pub const ALL: [Quick; 8] = [Quick::Dark, Quick::Awake, Quick::Power, Quick::NightLight, Quick::Focus, Quick::Airplane, Quick::Project, Quick::Cast];
+    pub const ALL: [Quick; 9] = [Quick::Dark, Quick::Awake, Quick::Power, Quick::NightLight, Quick::Focus, Quick::Airplane, Quick::Hotspot, Quick::Project, Quick::Cast];
 
     /// Its name in the settings' list of what is hidden.
     pub fn key(self) -> &'static str {
@@ -593,6 +604,7 @@ impl Quick {
             Quick::NightLight => "quick.nightlight",
             Quick::Focus => "quick.focus",
             Quick::Airplane => "quick.airplane",
+            Quick::Hotspot => "quick.hotspot",
             Quick::Project => "quick.project",
             Quick::Cast => "quick.cast",
         }
@@ -606,30 +618,39 @@ impl Quick {
             Quick::NightLight => "Gece ışığı",
             Quick::Focus => "Rahatsız etmeyin",
             Quick::Airplane => "Uçak modu",
+            Quick::Hotspot => "Mobil etkin nokta",
             Quick::Project => "Yansıt",
             Quick::Cast => "Yayınla",
         })
     }
 
-    /// The page of Windows it opens; `None` for the three that switch something themselves and for "project", which is a panel of
-    /// Windows started as a program.
+    /// The page of Windows where the thing is set: what a right click opens, and a press where the button cannot switch it here
+    /// ([`Quick::page_at`]). `None` for dark mode and keeping the PC awake, which have none worth going to, and for "project",
+    /// which is a panel of Windows started as a program.
     pub fn page(self) -> Option<&'static str> {
         match self {
             Quick::NightLight => Some("ms-settings:nightlight"),
             Quick::Focus => Some("ms-settings:notifications"),
             Quick::Airplane => Some("ms-settings:network-airplanemode"),
+            Quick::Hotspot => Some("ms-settings:network-mobilehotspot"),
+            Quick::Power => Some("ms-settings:powersleep"),
             Quick::Cast => Some("ms-settings-connectabledevices:devicediscovery"),
-            Quick::Dark | Quick::Awake | Quick::Power | Quick::Project => None,
+            Quick::Dark | Quick::Awake | Quick::Project => None,
         }
     }
 
-    /// The page a press opens now: [`Quick::page`], and for the power mode, while energy saver holds it, Windows' page of energy
-    /// saver, where it is turned off. (Before, the press asked for the next mode, Windows put efficiency back, and the button
-    /// seemed to do nothing.)
+    /// The page a press opens now, `None` where the press switches the thing itself: "Cast" always opens its page; night light,
+    /// airplane mode and the hotspot open theirs only where Windows does not answer for them here; and the power mode, while
+    /// energy saver holds it, opens Windows' page of energy saver, where it is turned off. (Before, the press asked for the next
+    /// mode, Windows put efficiency back, and the button seemed to do nothing.)
     pub fn page_at(self, s: &QuickState) -> Option<&'static str> {
         match self {
             Quick::Power if s.saver => Some("ms-settings:batterysaver"),
-            _ => self.page(),
+            Quick::NightLight if s.night.is_none() => self.page(),
+            Quick::Airplane if s.airplane.is_none() => self.page(),
+            Quick::Hotspot if s.hotspot.is_none() => self.page(),
+            Quick::Cast => self.page(),
+            _ => None,
         }
     }
 
@@ -646,6 +667,7 @@ impl Quick {
             Quick::NightLight => L::Sunset,
             Quick::Focus => L::BellOff,
             Quick::Airplane => L::Plane,
+            Quick::Hotspot => L::RadioTower,
             Quick::Project => L::Projector,
             Quick::Cast => L::Cast,
         }
@@ -657,7 +679,37 @@ impl Quick {
             Quick::Dark => s.dark,
             Quick::Awake => s.awake,
             Quick::Power => s.saver || s.power.is_some_and(|m| m != PowerMode::Balanced),
-            _ => false,
+            Quick::NightLight => s.night == Some(true),
+            Quick::Focus => s.focus,
+            Quick::Airplane => s.airplane == Some(true),
+            Quick::Hotspot => s.hotspot == Some(true),
+            Quick::Project | Quick::Cast => false,
+        }
+    }
+
+    /// The state a press asks for, for the buttons that switch something Windows keeps (night light, "Do not disturb", airplane
+    /// mode, the hotspot): the other side of what it is at. `None` for the others, and where the press opens a page instead.
+    pub fn flips_to(self, s: &QuickState) -> Option<bool> {
+        if self.page_at(s).is_some() {
+            return None;
+        }
+        match self {
+            Quick::NightLight => s.night.map(|on| !on),
+            Quick::Focus => Some(!s.focus),
+            Quick::Airplane => s.airplane.map(|on| !on),
+            Quick::Hotspot => s.hotspot.map(|on| !on),
+            _ => None,
+        }
+    }
+
+    /// `s` with this button's thing at `on` (what a press shows at once, before Windows is read again).
+    pub fn with(self, s: QuickState, on: bool) -> QuickState {
+        match self {
+            Quick::NightLight => QuickState { night: Some(on), ..s },
+            Quick::Focus => QuickState { focus: on, ..s },
+            Quick::Airplane => QuickState { airplane: Some(on), ..s },
+            Quick::Hotspot => QuickState { hotspot: Some(on), ..s },
+            _ => s,
         }
     }
 
@@ -1673,19 +1725,19 @@ mod tests {
     #[test]
     fn the_quick_buttons_are_the_ones_not_hidden_and_say_what_they_are_at() {
         let none = |_: &str| false;
-        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false };
+        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false, ..QuickState::default() };
         assert_eq!(quick_buttons(&none, &state), Quick::ALL);
         // no power mode told by Windows: no such button
         let no_power = QuickState { power: None, ..state };
         assert!(!quick_buttons(&none, &no_power).contains(&Quick::Power));
-        assert_eq!(quick_buttons(&none, &no_power).len(), 7);
+        assert_eq!(quick_buttons(&none, &no_power).len(), 8);
         // hidden one by one, or the whole row
         let some = |k: &str| k == "quick.cast" || k == "quick.dark";
-        assert_eq!(quick_buttons(&some, &state), [Quick::Awake, Quick::Power, Quick::NightLight, Quick::Focus, Quick::Airplane, Quick::Project]);
+        assert_eq!(quick_buttons(&some, &state), [Quick::Awake, Quick::Power, Quick::NightLight, Quick::Focus, Quick::Airplane, Quick::Hotspot, Quick::Project]);
         assert!(quick_buttons(&|k| k == "quick", &state).is_empty());
         // lit, symbol and words
         assert!(Quick::Dark.lit(&state) && !Quick::Awake.lit(&state) && !Quick::Power.lit(&state) && !Quick::Cast.lit(&state));
-        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false };
+        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false, ..QuickState::default() };
         assert!(Quick::Power.lit(&fast) && Quick::Awake.lit(&fast) && !Quick::Dark.lit(&fast));
         assert_eq!([Quick::Power.icon(&state), Quick::Power.icon(&fast), Quick::Power.icon(&QuickState { power: Some(PowerMode::Efficiency), ..state })], [L::Gauge, L::Zap, L::Leaf]);
         assert_eq!(Quick::Power.tip(&state, TR), "Güç modu: dengeli");
@@ -1698,8 +1750,9 @@ mod tests {
             assert!(q.key().starts_with("quick.") && keys.insert(q.key()), "{q:?}");
             assert_eq!(q.tip(&no_power, TR).is_empty(), false);
         }
-        assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 4);
+        assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 6);
         assert_eq!(Quick::NightLight.page(), Some("ms-settings:nightlight"));
+        assert_eq!(Quick::Hotspot.page(), Some("ms-settings:network-mobilehotspot"));
         // energy saver holds the power mode: the button says so and opens energy saver's page instead of asking for a mode Windows
         // would undo; the other buttons are not touched by it
         let held = QuickState { saver: true, ..state };
@@ -1708,11 +1761,42 @@ mod tests {
         assert_eq!(Quick::Power.page_at(&held), Some("ms-settings:batterysaver"));
         assert_eq!(Quick::Power.page_at(&state), None, "without energy saver a press switches the mode itself");
         for q in Quick::ALL.into_iter().filter(|q| *q != Quick::Power) {
-            assert_eq!(q.page_at(&held), q.page(), "{q:?}");
+            assert_eq!(q.page_at(&held), q.page_at(&state), "{q:?}");
         }
+        assert_eq!(Quick::Hotspot.name(EN), "Mobile hotspot");
         // the parts that can be hidden have names in both languages too
         for part in PARTS {
             assert!(!part_name(part, TR).is_empty() && !part_name(part, EN).is_empty(), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_switch_windows_answers_for_flips_in_place_and_one_it_does_not_opens_its_page() {
+        let unknown = QuickState::default();
+        // night light, airplane mode, the hotspot: no answer from Windows here, so their page as before
+        for q in [Quick::NightLight, Quick::Airplane, Quick::Hotspot] {
+            assert_eq!(q.page_at(&unknown), q.page(), "{q:?}");
+            assert_eq!(q.flips_to(&unknown), None, "{q:?}");
+            assert!(!q.lit(&unknown), "{q:?}");
+        }
+        // with an answer they switch where they are, lit while on
+        let off = QuickState { night: Some(false), airplane: Some(false), hotspot: Some(false), focus: false, ..unknown };
+        for q in [Quick::NightLight, Quick::Focus, Quick::Airplane, Quick::Hotspot] {
+            assert_eq!(q.page_at(&off), None, "{q:?}");
+            assert_eq!(q.flips_to(&off), Some(true), "{q:?}");
+            let on = q.with(off, true);
+            assert!(q.lit(&on) && !q.lit(&off), "{q:?}");
+            assert_eq!(q.flips_to(&on), Some(false), "{q:?}");
+            // (one button's press touches no other's state)
+            for other in Quick::ALL.into_iter().filter(|o| *o != q) {
+                assert_eq!(other.lit(&on), other.lit(&off), "{q:?} moved {other:?}");
+            }
+        }
+        // "Do not disturb" always switches here; cast always opens its page, and the others switch nothing of Windows'
+        assert_eq!(Quick::Focus.page_at(&unknown), None);
+        assert_eq!(Quick::Cast.page_at(&off), Quick::Cast.page());
+        for q in [Quick::Dark, Quick::Awake, Quick::Power, Quick::Project, Quick::Cast] {
+            assert_eq!(q.flips_to(&off), None, "{q:?}");
         }
     }
 

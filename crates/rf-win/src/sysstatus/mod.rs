@@ -18,6 +18,9 @@
 //! | `wifi` | WinRT `Radio` (on / off) and the Native Wifi API: the networks in range, which is connected, which are saved | WLAN notifications (scan ended, connected, disconnected), `Radio.StateChanged` | a thread of its own while the panel is open |
 //! | `radio` | WinRT `Radio.SetStateAsync`: switches Wi-Fi or Bluetooth on and off | none (the followers above hear of it) | a thread per switch |
 //! | `toggles` | Windows' dark mode (two registry values and the broadcast), keep awake (`SetThreadExecutionState`), the power mode (the plan's overlay) | none: read when the panel opens | a thread per switch; one that holds the PC awake while asked |
+//! | `nightlight` | night light: its record in the user's cloud store in the registry | none: read when the panel opens and every few seconds while it is open | a thread per switch |
+//! | `airplane` | airplane mode: the radio manager's system radio state (`IRadioManager`) | none: read like `nightlight` | a thread per switch |
+//! | `hotspot` | mobile hotspot: WinRT `NetworkOperatorTetheringManager` over the connection to the internet | none: read like `nightlight` | a thread per switch |
 //! | `inuse` | the user's consent store: which programs use the microphone or the camera now | none: read when the panel opens and every few seconds while it is open | nothing of its own |
 //! | `btaudio` | SetupAPI: a Bluetooth device's battery level; kernel streaming: the request that connects or lets go a headset's sound | none | nothing of its own (called from `bluetooth`'s thread, and a thread per request) |
 //! | `power` | `GetSystemPowerStatus`: battery percent, charging | `RegisterPowerSettingNotification` (callback form, no window) | nothing of our own: Windows calls back |
@@ -25,21 +28,25 @@
 //!
 //! Nothing here changes a setting by itself: the writes (`audio::set_volume`, `audio::set_muted`, `media::Transport`,
 //! `brightness::Screens::set`, `audio::set_default_output`, the microphone's three, `radio::set`, `wifi::connect`, `wifi::connect_with_password`,
-//! `wifi::disconnect`, `toggles::set_dark`, `toggles::set_awake`, `toggles::set_power_mode`, `btaudio::set_connected`, `appvolume::set_mixer_level`,
+//! `wifi::disconnect`, `toggles::set_dark`, `toggles::set_awake`, `toggles::set_power_mode`, `nightlight::set`, `airplane::set`, `hotspot::set`,
+//! `btaudio::set_connected`, `appvolume::set_mixer_level`,
 //! `appvolume::set_device_level`)
 //! are called only as the direct result of the user's click or drag in the panel.
 //!
 //! COM: the audio, WinRT and brightness threads are initialised as MTA (what these APIs and their callbacks want). None of them is
 //! the shell thread (`crate::sta`), and none is a single-threaded apartment that does not pump messages.
 
+pub mod airplane;
 pub mod audio;
 pub mod bluetooth;
 pub mod brightness;
 pub mod btaudio;
+pub mod hotspot;
 pub mod hyperwatch;
 pub mod media;
 pub mod netspeed;
 pub mod network;
+pub mod nightlight;
 pub mod inuse;
 pub mod power;
 pub mod radio;

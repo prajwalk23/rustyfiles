@@ -102,12 +102,17 @@ impl PathResolver for RealPaths {
 
 // ---------------------------------------------------------------- the translation (pure)
 
+/// The id an icon is remembered under when its program gave the window handle as the id (no real id is this one).
+const WINDOW_AS_ID: u32 = u32::MAX;
+
 /// The identity the order file remembers an icon by (see the file's head).
 pub fn stable_id(icon: &rf_win::trayhost::TrayIcon, path: Option<&str>) -> StableId {
     let exe = path.filter(|p| !p.trim().is_empty()).unwrap_or(icon.owner_exe.as_str());
     match icon.key {
         WireKey::Guid(g) => StableId::of(Some(&g.to_string()), exe, icon.uid),
-        WireKey::Wnd { uid, .. } => StableId::of(None, exe, uid),
+        // (some programs give their window's handle as the id: every Delphi TTrayIcon does, and MSI Afterburner. That is a new number
+        // at each start, and the icon the user put on the strip was a new one in the overflow every time)
+        WireKey::Wnd { hwnd, uid } => StableId::of(None, exe, if uid == hwnd { WINDOW_AS_ID } else { uid }),
     }
 }
 
@@ -881,6 +886,18 @@ mod tests {
         assert_eq!(icons[0].id, StableId::from_guid("{7820ae73-23e3-4229-82c1-e41cb67d5b9c}").unwrap());
         assert_eq!(icons[1].id, StableId::from_program("c:\\apps\\cloud.exe", 7), "the path is resolved, lower-cased by the identity");
         assert_ne!(icons[0].key, icons[1].key);
+    }
+
+    #[test]
+    fn a_window_handle_given_as_the_id_is_the_same_icon_after_a_restart() {
+        let after_a_start = |wnd: u32| {
+            let h = FakeHost::new(false);
+            h.add(&spec(wnd, wnd, 10, "wise.exe", "a"));
+            convert(&h, &[(10, "C:\\Apps\\wise.exe")])[0].id.clone()
+        };
+        let id = after_a_start(0x103D6);
+        assert_eq!(after_a_start(0x1D00AE), id);
+        assert_eq!(StableId::from_stored(id.as_str()), Some(id), "the order file reads it back");
     }
 
     fn system_spec(hwnd: u32, pid: u32, exe: &str, kind: own_icons::SystemIcon) -> IconSpec {

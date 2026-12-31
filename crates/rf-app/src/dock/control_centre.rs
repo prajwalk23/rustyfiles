@@ -32,7 +32,8 @@
 //!
 //! A DETAIL TAKES THE PLACE of other cards, it does not make the panel taller (`cc_model::layout` says which and why): the
 //! outputs open out upwards from the sound card over the tiles and the media card, a tile's list downwards over the media, sound
-//! and brightness cards. One is open at a time; the button that opened it closes it. IT GROWS: the card comes out of the edge
+//! and brightness cards, and with several displays the brightness card's own list (all of them at once, or each one) upwards over
+//! everything above it. One is open at a time; the button that opened it closes it. IT GROWS: the card comes out of the edge
 //! that stays (the sound card's top, the tiles' bottom) on a spring (`cc_model::Unfold`), over the cards it covers, which fade
 //! under it, and folds back the same way (a first version that changed at once did not read as growing). With the animations setting off it is there at once.
 //!
@@ -98,8 +99,12 @@ use crate::theme::Palette as ThemePalette;
 /// The two sliders' ids (for the drag).
 const SL_VOLUME: usize = 0;
 const SL_MIC: usize = 2;
-/// The brightness sliders: this plus the display's place in the list (the primary one is 0).
+/// The brightness card's sliders: this plus the display's place in the list (the primary one is 0).
 const SL_SCREEN: usize = 50;
+/// In the card that opens above the brightness card: the same displays' sliders (this plus the place), and the one for all of
+/// them. Ids of their own: both cards are on the screen at once, and two sliders with one id would both follow one drag.
+const SL_SCREEN_ROW: usize = 70;
+const SL_SCREEN_ALL: usize = 90;
 /// The mixer's sliders: this plus the slider's place in the detail (`cc_model::mixer_slot`).
 const SL_APP: usize = 100;
 /// A row of the mixer under a device's name, as in EarTrumpet's flyout: a picture (the program's icon, or the device's speaker),
@@ -107,6 +112,18 @@ const SL_APP: usize = 100;
 const MIXER_ICON: f32 = 18.0;
 /// Cap on cached mixer app icons in the persistent Control Centre window so GPU sprite-atlas usage stays bounded.
 const MIXER_ICON_LIMIT: usize = 64;
+
+/// The displays a brightness slider moves, of those that answer (their places in the list): the slider for all moves every one,
+/// a display's own moves that one. Any other slider moves none.
+fn screen_targets(which: usize, answering: &[usize]) -> Vec<usize> {
+    let one = match which {
+        SL_SCREEN_ALL => return answering.to_vec(),
+        s if (SL_SCREEN..SL_SCREEN_ROW).contains(&s) => s - SL_SCREEN,
+        s if (SL_SCREEN_ROW..SL_SCREEN_ALL).contains(&s) => s - SL_SCREEN_ROW,
+        _ => return Vec::new(),
+    };
+    answering.iter().copied().filter(|&i| i == one).collect()
+}
 
 /// Resolves the icon source for a volume-mixer application row (`None` for the system sounds row or unknown apps).
 fn mixer_icon_source(app: &MixerApp) -> Option<IconSource> {
@@ -513,16 +530,22 @@ impl CcView {
             tiles,
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
             sound: !self.sound_sides(cx).is_empty(),
-            brightness: if hidden("brightness", cx) { 0 } else { self.brightness.iter().filter(|b| b.available).count() },
+            brightness: if hidden("brightness", cx) { 0 } else { self.screens_answering().len() },
             // (the mixer's rows are the devices' sections, heads included)
             // (and the password's two rows in Wi-Fi's, while one is asked for)
             detail: self.detail_now().map(|d| {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
-                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
+                let screens = if d == Detail::Screens { cc_model::screen_rows(self.screens_answering().len()) } else { 0 };
+                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + screens + asking)
             }),
         }
+    }
+
+    /// The places of the displays that answer, in the brightness list.
+    fn screens_answering(&self) -> Vec<usize> {
+        self.brightness.iter().enumerate().filter(|(_, b)| b.available).map(|(i, _)| i).collect()
     }
 
     fn now_ms(&self) -> u64 {
@@ -541,6 +564,7 @@ impl CcView {
         let owned = match d {
             Detail::Outputs | Detail::Mixer => self.sound_sides(cx).contains(&0),
             Detail::Inputs => self.sound_sides(cx).contains(&1),
+            Detail::Screens => self.screens_answering().len() > 1 && !hidden("brightness", cx),
             _ => self.tiles_now(cx).into_iter().any(|t| cc_model::detail_of(t) == Some(d)),
         };
         if !owned {
@@ -708,7 +732,7 @@ impl CcView {
             // the one that is out folds back; one that is folding back and is pressed again turns round
             Some(d) if d == kind => self.unfold.go(!self.unfold.opening(), now, animate),
             // another tile's list is out in the same place: the list changes, the place stays
-            Some(d) if d != Detail::Outputs && kind != Detail::Outputs && d != Detail::Mixer && kind != Detail::Mixer => {
+            Some(d) if d != Detail::Outputs && kind != Detail::Outputs && d != Detail::Mixer && kind != Detail::Mixer && d != Detail::Screens && kind != Detail::Screens => {
                 self.detail = Some(kind);
                 self.unfold.go(true, now, animate);
             }
@@ -1100,9 +1124,11 @@ impl CcView {
             Ev::Brightness(list) => {
                 // (fewer displays than last time: a monitor unplugged, or external ones switched off in Settings)
                 self.brightness.truncate(list.len());
+                // (the displays the slider being dragged moves)
+                let held = self.drag.map_or_else(Vec::new, |d| screen_targets(d, &self.screens_answering()));
                 for (i, b) in list.into_iter().enumerate() {
                     let old = self.brightness.get(i).copied();
-                    if self.drag != Some(SL_SCREEN + i) && (b.available || !old.is_some_and(|o| o.available)) {
+                    if !held.contains(&i) && (b.available || !old.is_some_and(|o| o.available)) {
                         if i < self.brightness.len() {
                             self.brightness[i] = b;
                         } else {
@@ -1194,7 +1220,7 @@ impl CcView {
         if self.sound_open(cx) != Some(side) {
             self.sound_swap.go(side, self.now_ms(), crate::settings::animations());
             // (a list of devices that is out turns to the other side's devices; the mixer, which is no side's list, stays)
-            if self.detail.is_some_and(|d| d.upwards() && d != Detail::Mixer) && self.unfold.opening() {
+            if self.detail.is_some_and(|d| d.upwards() && !matches!(d, Detail::Mixer | Detail::Screens)) && self.unfold.opening() {
                 self.detail = Some(if side == 0 { Detail::Outputs } else { Detail::Inputs });
             }
             self.refit(cx);
@@ -1350,12 +1376,14 @@ impl CcView {
                 }
             }
             screen if (SL_SCREEN..SL_APP).contains(&screen) => {
-                let index = screen - SL_SCREEN;
-                if let (Some(b), Some(live)) = (self.brightness.get_mut(index), self.live.as_ref()) {
-                    let raw = b.value_at(fraction);
-                    if raw != b.value {
-                        b.value = raw;
-                        live.brightness.set(index, raw);
+                // (the slider for all: the same share of each display's own range)
+                for index in screen_targets(screen, &self.screens_answering()) {
+                    if let (Some(b), Some(live)) = (self.brightness.get_mut(index), self.live.as_ref()) {
+                        let raw = b.value_at(fraction);
+                        if raw != b.value {
+                            b.value = raw;
+                            live.brightness.set(index, raw);
+                        }
                     }
                 }
             }
@@ -1402,7 +1430,8 @@ impl CcView {
                 }
                 Some((self.mixer_level(d, a, cx), 20))
             }
-            screen if (SL_SCREEN..SL_APP).contains(&screen) => self.brightness.get(screen - SL_SCREEN).filter(|b| b.available).map(|b| (b.fraction(), 20)),
+            // (the slider for all shows the level of the first display it moves, the primary one)
+            screen if (SL_SCREEN..SL_APP).contains(&screen) => self.brightness.get(*screen_targets(screen, &self.screens_answering()).first()?).map(|b| (b.fraction(), 20)),
             _ => None,
         }
     }
@@ -2000,14 +2029,14 @@ impl CcView {
             let glyph = audio::glyph(&audio::AudioSnapshot { available: true, volume: frac, muted, ..Default::default() });
             let speaker = Icon::new(cc_model::volume_icon(glyph)).size(px(MIXER_ICON * 0.85)).text_color(look.pal.text().hsla());
             let tip: SharedString = dev.name.clone().into();
-            rows.push(self.mixer_row(slot, ("cc-mixer-device", i), speaker.into_any_element(), tip, frac, muted, slider_width, look, cx));
+            rows.push(self.mixer_row(SL_APP + slot, ("cc-mixer-device", i), speaker.into_any_element(), tip, frac, muted, slider_width, look, cx));
             slot += 1;
             // then every program that plays on it
             for app in &dev.apps {
                 let (frac, muted) = (self.mixer_level(dev, Some(app), cx), self.mixer_muted(dev, Some(app), cx));
                 let tip: SharedString = if app.system { t!("Sistem sesleri").into() } else { app.name.clone().into() };
                 let picture = self.mixer_picture(app, look, cx);
-                rows.push(self.mixer_row(slot, ("cc-mixer-app", slot), picture, tip, frac, muted, slider_width, look, cx));
+                rows.push(self.mixer_row(SL_APP + slot, ("cc-mixer-app", slot), picture, tip, frac, muted, slider_width, look, cx));
                 slot += 1;
             }
         }
@@ -2015,10 +2044,29 @@ impl CcView {
         (self.detail_head(t!("Uygulama sesleri").to_string(), None, look, cx), rows)
     }
 
-    /// One slider's row of the mixer: its picture (named by its tooltip), the slider, the level in per cent (a crossed speaker while
-    /// it is muted).
+    /// Every display's brightness together and each on its own: the card that opens out above the brightness card. The displays
+    /// are named by the numbers their buttons have there, and the sun is all of them.
+    fn detail_screens(&self, panel_width: f32, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
+        let slider_width = mixer_slider_width(panel_width);
+        let screens = self.screens_answering();
+        let mut rows = Vec::new();
+        if let Some(&first) = screens.first() {
+            let sun = Icon::new(L::Sun).size(px(MIXER_ICON * 0.85)).text_color(look.pal.text().hsla()).into_any_element();
+            rows.push(self.mixer_row(SL_SCREEN_ALL, ("cc-screens-all", 0), sun, t!("Tüm ekranlar").into(), self.brightness[first].fraction(), false, slider_width, look, cx));
+        }
+        for i in screens {
+            let number = div().text_xs().font_weight(FontWeight::SEMIBOLD).child((i + 1).to_string()).into_any_element();
+            let tip: SharedString = format!("{} {}", t!("Ekran"), i + 1).into();
+            rows.push(self.mixer_row(SL_SCREEN_ROW + i, ("cc-screens-one", i), number, tip, self.brightness[i].fraction(), false, slider_width, look, cx));
+        }
+        rows.push(self.detail_link("cc-display-settings", t!("Görüntü ayarları"), "ms-settings:display", look, cx));
+        (self.detail_head(t!("Parlaklık").to_string(), None, look, cx), rows)
+    }
+
+    /// One slider's row of the mixer or of the displays' card: its picture (named by its tooltip), the slider (`which` is its id),
+    /// the level in per cent (a crossed speaker while it is muted).
     #[allow(clippy::too_many_arguments)]
-    fn mixer_row(&self, slot: usize, id: (&'static str, usize), picture: AnyElement, tip: SharedString, frac: f32, muted: bool, slider_width: f32, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+    fn mixer_row(&self, which: usize, id: (&'static str, usize), picture: AnyElement, tip: SharedString, frac: f32, muted: bool, slider_width: f32, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         let secondary = look.pal.text_secondary().hsla();
         let value = if muted {
             Icon::new(L::VolumeX).size(icon::XS).text_color(secondary).into_any_element()
@@ -2042,7 +2090,7 @@ impl CcView {
                     .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
                     .child(picture),
             )
-            .child(self.slider_of(SL_APP + slot, frac, slider_width, look, cx))
+            .child(self.slider_of(which, frac, slider_width, look, cx))
             .child(h_flex().w(px(MIXER_VALUE_W)).flex_shrink_0().justify_end().child(value))
             .into_any_element()
     }
@@ -2324,6 +2372,7 @@ impl CcView {
             Detail::Outputs => self.detail_outputs(look, cx),
             Detail::Inputs => self.detail_inputs(look, cx),
             Detail::Mixer => self.detail_mixer(panel_width, look, cx),
+            Detail::Screens => self.detail_screens(panel_width, look, cx),
             Detail::Wifi => self.detail_wifi(look, cx),
             Detail::Bluetooth => self.detail_bluetooth(look, words, cx),
             Detail::Network => self.detail_network(look, words, cx),
@@ -2357,7 +2406,9 @@ impl CcView {
         let open = if screens.iter().any(|(i, _)| *i == self.bright_swap.open()) { self.bright_swap.open() } else { screens[0].0 };
         let moving = self.bright_swap.open() == open;
         let inner_width = cc_model::card_inner_width(panel_width);
-        let open_w = cc_model::open_width(screens.len(), inner_width);
+        // (with several, the row ends with the button of the card that has all of them)
+        let ends = if several { cc_model::HEAD + cc_model::ROW_GAP } else { 0.0 };
+        let open_w = cc_model::open_width(screens.len(), inner_width - ends);
         let slider_w = cc_model::open_slider(open_w, inner_width);
         let mut row = h_flex().h(px(cc_model::HEAD)).gap(px(cc_model::ROW_GAP)).items_center();
         for (i, b) in screens {
@@ -2397,6 +2448,13 @@ impl CcView {
             }
             row = row.child(item);
         }
+        let all = several.then(|| {
+            let stop = self.stop("cc-screens", 0, cx);
+            let icon = if self.is_open(Detail::Screens) { L::ChevronDown } else { L::ChevronUp };
+            self.round_button("cc-screens", icon, cc_model::HEAD, false, look, (Some(&stop), Some(t!("Tüm ekranlar"))))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_detail(Detail::Screens, cx)))
+        });
+        let row = row.children(all);
         Some(self.card(look).flex_shrink_0().px(px(12.)).py(px(12.)).child(row).child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).text_xs().text_color(secondary).child(t!("Parlaklık"))).into_any_element())
     }
 
@@ -2575,7 +2633,20 @@ fn slider_label(fraction: f32, last: &mut Option<(i32, SharedString)>) -> Shared
 
 #[cfg(test)]
 mod tests {
-    use super::{MIXER_MIN_SLIDER_W, MIXER_SLIDER_W, cc_model, mixer_slider_width};
+    use super::{MIXER_MIN_SLIDER_W, MIXER_SLIDER_W, SL_APP, SL_MIC, SL_SCREEN, SL_SCREEN_ALL, SL_SCREEN_ROW, SL_VOLUME, cc_model, mixer_slider_width, screen_targets};
+
+    #[test]
+    fn the_slider_for_all_moves_every_display_and_the_others_move_one() {
+        // (of three displays the second does not answer)
+        let answering = [0, 2];
+        assert_eq!(screen_targets(SL_SCREEN_ALL, &answering), [0, 2]);
+        assert_eq!(screen_targets(SL_SCREEN + 2, &answering), [2]);
+        assert_eq!(screen_targets(SL_SCREEN_ROW + 2, &answering), [2]);
+        assert!(screen_targets(SL_SCREEN_ROW + 1, &answering).is_empty());
+        for other in [SL_VOLUME, SL_MIC, SL_APP, SL_APP + 3] {
+            assert!(screen_targets(other, &answering).is_empty(), "{other}");
+        }
+    }
 
     #[test]
     fn slider_hint_tracks_the_rounded_level_in_both_directions() {

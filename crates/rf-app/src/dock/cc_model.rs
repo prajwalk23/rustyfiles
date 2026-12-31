@@ -109,6 +109,8 @@ pub enum Detail {
     /// level: opens out UPWARDS from the sound card, by a button of its own (issue 22: under the output devices it was two clicks and
     /// a scroll away).
     Mixer,
+    /// Every display's brightness together, and each on its own: opens out UPWARDS from the brightness card.
+    Screens,
     /// A tile's own list: opens out DOWNWARDS from the tiles.
     Wifi,
     Bluetooth,
@@ -118,7 +120,7 @@ pub enum Detail {
 impl Detail {
     /// It opens out upwards, from a card under it (the others open downwards, from the tiles).
     pub fn upwards(self) -> bool {
-        matches!(self, Detail::Outputs | Detail::Inputs | Detail::Mixer)
+        matches!(self, Detail::Outputs | Detail::Inputs | Detail::Mixer | Detail::Screens)
     }
 }
 
@@ -238,7 +240,7 @@ fn base(s: &Shown) -> Vec<Section> {
 /// A DETAIL TAKES THE PLACE OF OTHER SECTIONS, it is not added to them (so the panel does not grow; a tile's detail opens downwards the same
 /// way). A list of devices opens out UPWARDS from its card (the outputs from the sound card, the inputs
 /// from the microphone's): its card stands where everything above that card was, and the card that was pressed stays where it
-/// is. A tile's list opens out DOWNWARDS: its card stands where everything under the tiles was, and the tiles stay. The card is as
+/// is. The displays' card does the same from the brightness card. A tile's list opens out DOWNWARDS: its card stands where everything under the tiles was, and the tiles stay. The card is as
 /// tall as the room it takes, so the panel keeps its height; its rows scroll when they are more than fit. ONLY when that room is
 /// too small to be a list at all is the card taller than the room: as tall as its rows want, up to `DETAIL_USABLE_ROWS` of them,
 /// and the panel grows by the difference while the card opens. A detail whose owner is not there (no sound device, no tiles) is
@@ -247,7 +249,11 @@ pub fn layout(s: &Shown) -> Layout {
     let mut all = base(s);
     let owner = s.detail.and_then(|(d, rows)| {
         // (the outputs and the inputs both open out of the sound card, which has the speaker and the microphone)
-        let at = all.iter().position(|sec| if d.upwards() { *sec == Section::Sound } else { matches!(sec, Section::Tiles(_)) })?;
+        let at = all.iter().position(|sec| match d {
+            Detail::Screens => matches!(sec, Section::Brightness(_)),
+            d if d.upwards() => *sec == Section::Sound,
+            _ => matches!(sec, Section::Tiles(_)),
+        })?;
         Some((d, rows, at))
     });
     let Some((kind, rows, at)) = owner else {
@@ -385,8 +391,8 @@ pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioS
     match d {
         Detail::Outputs => audio.map_or(0, |a| a.devices.len()) + 1,
         Detail::Inputs => mic.map_or(0, |a| a.devices.len()) + 1,
-        // (the programs' rows are the panel's own to count: `mixer_rows`)
-        Detail::Mixer => 0,
+        // (the programs' rows and the displays' are the panel's own to count: `mixer_rows`, `screen_rows`)
+        Detail::Mixer | Detail::Screens => 0,
         Detail::Wifi => match wifi {
             Some(w) if w.power == Power::On && w.listing == Listing::Denied => 3,
             Some(w) if w.power == Power::On && !w.networks.is_empty() => w.networks.len() + 1,
@@ -472,6 +478,11 @@ impl Swap {
 /// The width of an item whose share is `share`: a round button when 0, `open` when 1.
 pub fn swap_width(share: f32, open: f32) -> f32 {
     (HEAD + (open - HEAD) * share).max(0.0)
+}
+
+/// The rows of the displays' card: the slider for all of them, one for each of `screens` displays, and the way to Windows' page.
+pub fn screen_rows(screens: usize) -> usize {
+    screens + 2
 }
 
 /// The rows of the mixer's detail, for output devices with `apps[i]` programs playing on device `i`: each device is a section, as in
@@ -1368,11 +1379,15 @@ mod tests {
         for bits in 0u32..(1 << 8) {
             let on = |bit: u32| bits & (1 << bit) != 0;
             let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), detail: None };
-            for d in [Detail::Outputs, Detail::Inputs, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
+            for d in [Detail::Outputs, Detail::Inputs, Detail::Screens, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
                 for rows in [1usize, 2, 6, 30] {
                     let open = Shown { detail: Some((d, rows)), ..base };
                     let l = layout(&open);
-                    let owner = if d.upwards() { base.sound } else { base.tiles > 0 };
+                    let owner = match d {
+                        Detail::Screens => base.brightness > 0,
+                        d if d.upwards() => base.sound,
+                        _ => base.tiles > 0,
+                    };
                     assert_eq!(l.area.is_some(), owner, "{open:?}");
                     assert_eq!(height_at(&open, 0.0), height(&base), "folded is the panel without it: {open:?}");
                     assert!(height(&open) >= height(&base), "{open:?}");
@@ -1562,6 +1577,21 @@ mod tests {
         assert_eq!(l.area.unwrap().covered, vec![Section::Media, Section::Sound, Section::Brightness(4)]);
         assert_eq!(l.after, vec![Section::Bottom]);
         assert!(Detail::Outputs.upwards() && Detail::Inputs.upwards() && !Detail::Wifi.upwards() && !Detail::Bluetooth.upwards() && !Detail::Network.upwards());
+    }
+
+    /// The displays' card opens out above the brightness card, over everything that stands above it; the card itself stays.
+    #[test]
+    fn the_displays_card_opens_above_the_brightness_card() {
+        let card = Some((Detail::Screens, screen_rows(2)));
+        let all = Shown { tiles: 3, media: true, sound: true, brightness: 2, detail: card, ..Default::default() };
+        let l = layout(&all);
+        assert_eq!(l.after, vec![Section::Brightness(2), Section::Bottom]);
+        let a = l.area.unwrap();
+        assert_eq!((a.upwards, a.covered), (true, vec![Section::Tiles(2), Section::Media, Section::Sound]));
+        assert_eq!(height(&all), height(&Shown { detail: None, ..all }), "the panel keeps its height");
+        // nothing above the brightness card: the card takes its own height
+        let bare = Shown { brightness: 2, detail: card, ..Default::default() };
+        assert_eq!(sections(&bare), vec![Section::Detail(Detail::Screens, detail_height(4)), Section::Brightness(2), Section::Bottom]);
     }
 
     #[test]

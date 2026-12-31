@@ -2451,6 +2451,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Ses aygıtı", "Sound device"),
     ("Şimdi çalıyor", "Now playing"),
     ("Parlaklık", "Brightness"),
+    ("Tüm ekranlar", "All displays"),
+    ("Ekran", "Display"),
     ("rustyfiles Başlat menüsünü kullan", "Use the rustyfiles Start menu"),
     ("Dock'taki logo ve arama alanı Windows'un Başlat menüsü yerine rustyfiles'ın kendi panelini açar. Kapalıyken Windows'un Başlat menüsü ve hızlı arama açılır.", "The dock's logo and search field open the rustyfiles Start panel instead of Windows' Start menu. When off, Windows' Start menu and the quick search open."),
     ("rustyfiles denetim merkezini kullan", "Use the rustyfiles control centre"),

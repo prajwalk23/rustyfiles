@@ -702,7 +702,11 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(L::LoaderCircle).size(icon::SM).text_color(accent))
+                    .child(if v.paused {
+                        Icon::new(L::LoaderCircle).size(icon::SM).text_color(accent).into_any_element()
+                    } else {
+                        Icon::spinning(L::LoaderCircle, icon::SM, accent).into_any_element()
+                    })
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(pace))
                     .child(bar(p, v.frac, accent, Some(56.)))
                     .child(fold)
@@ -723,7 +727,11 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::LoaderCircle).size(icon::SM).text_color(accent))
+                .child(if v.paused {
+                        Icon::new(L::LoaderCircle).size(icon::SM).text_color(accent).into_any_element()
+                    } else {
+                        Icon::spinning(L::LoaderCircle, icon::SM, accent).into_any_element()
+                    })
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).child(v.title.clone()))
                 .child(fold),
         )

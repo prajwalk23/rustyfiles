@@ -438,6 +438,12 @@ impl Icon {
         svg().path(name.shared_path()).size(side).flex_shrink_0().text_color(tint).with_timed_transformation(pulse)
     }
 
+    /// A busy circle that turns until it is no longer drawn. Like [`Self::pulsing`], it holds still when motion is disabled.
+    pub fn spinning(name: IconName, side: Pixels, tint: Hsla) -> Svg {
+        let spin = TimedTransformation::rotation(motion::SPIN, Transformation::default());
+        svg().path(name.shared_path()).size(side).flex_shrink_0().text_color(tint).with_timed_transformation(spin)
+    }
+
     fn layout(&self, inherited: impl FnOnce() -> TextStyle) -> (Style, Hsla) {
         let (side, tint) = if let (Some(side), Some(tint)) = (self.side, self.tint) {
             (side.into(), tint)

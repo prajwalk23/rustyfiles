@@ -2982,7 +2982,11 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
         .items_start()
         .rounded(theme::RADIUS_SM)
         .hover(|s| s.bg(p.hover))
-        .child(div().pt(px(2.)).child(Icon::new(icon).size(icon::MD).text_color(icon_color)))
+        .child(div().pt(px(2.)).child(if running && !is_paused {
+            Icon::spinning(icon, icon::MD, icon_color).into_any_element()
+        } else {
+            Icon::new(icon).size(icon::MD).text_color(icon_color).into_any_element()
+        }))
         .child(
             v_flex()
                 .flex_1()

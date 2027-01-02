@@ -294,6 +294,8 @@ pub mod motion {
     pub const SCROLL_IDLE: Duration = Duration::from_secs(2);
     pub const TRANSFER_PULSE: Duration = Duration::from_millis(1200);
     pub const TRANSFER_DIM: f32 = 0.35;
+    /// One full turn of a busy circle.
+    pub const SPIN: Duration = Duration::from_millis(1000);
 }
 
 #[cfg(test)]

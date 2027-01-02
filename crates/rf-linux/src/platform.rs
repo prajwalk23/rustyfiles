@@ -1392,6 +1392,7 @@ pub mod fastcopy {
     pub static DROP_WSL_ZONE: AtomicBool = AtomicBool::new(false);
     pub const NOT_VERIFIED: &str = "Unverified files";
     pub const VERIFYING: &str = "Verifying…";
+    pub const FINALIZING: &str = "Finalizing…";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Verify { Off, Quick, Full }

@@ -1242,6 +1242,13 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     };
     // The journal says a copy finished (#864), but either file could have changed while
     // the app was closed. Size and date alone cannot justify removing that original.
+    // the check and the removal of a move's originals name no file: without this the card showed the last one copied until the end
+    let finalizing = || {
+        if kind == Transfer::Move {
+            (tracker.on_progress)(0, 0, Some(FINALIZING.to_string()));
+        }
+    };
+    finalizing();
     let bad = if kind == Transfer::Move && mode == Verify::Quick && out.before_resume != 0 {
         let (earlier, now) = out.copied.split_at(out.before_resume);
         let mut bad = check(earlier, Verify::Full, tracker);
@@ -1254,6 +1261,8 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     if tracker.stopped() {
         return Ok(false);
     }
+    // (again: reading copies back said that it was verifying)
+    finalizing();
     if kind == Transfer::Move {
         // only sources whose copy checked out go; skipped and failed ones stay
         let bad_set: HashSet<&PathBuf> = bad.iter().collect();
@@ -1582,6 +1591,8 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
 pub const NOT_VERIFIED: &str = "Doğrulanamayan dosyalar";
 /// Shown while copies are read back.
 pub const VERIFYING: &str = "Doğrulanıyor…";
+/// Shown while a move is checked and its originals are removed (translated by the app).
+pub const FINALIZING: &str = "Tamamlanıyor…";
 
 /// Every folder under `dir` (and `dir`).
 fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {

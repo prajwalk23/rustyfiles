@@ -25,6 +25,8 @@ use crate::gpui_platform_windows;
 fn progress_current(cur: String) -> String {
     if cur == rf_win::fastcopy::VERIFYING {
         t!("Doğrulanıyor…").to_string()
+    } else if cur == rf_win::fastcopy::FINALIZING {
+        t!("Tamamlanıyor…").to_string()
     } else {
         cur
     }
@@ -3250,6 +3252,7 @@ mod tests {
     #[test]
     fn the_verifying_label_is_translated_and_a_file_name_is_left_alone() {
         assert_eq!(super::progress_current(rf_win::fastcopy::VERIFYING.to_string()), crate::t!("Doğrulanıyor…"));
+        assert_eq!(super::progress_current(rf_win::fastcopy::FINALIZING.to_string()), crate::t!("Tamamlanıyor…"));
         assert_eq!(super::progress_current("photo.jpg".to_string()), "photo.jpg");
     }
 

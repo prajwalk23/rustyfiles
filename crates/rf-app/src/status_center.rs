@@ -2947,7 +2947,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
             // speed and time left from the moving average of the last few seconds
             let pace = op.stats.pace(op.secs(), (op.done, op.total), op.bytes.get());
             let text = match frac {
-                None => format!("{} {}", elapsed as u64, t!("sn")),
+                None => elapsed_text(elapsed as u64),
                 Some(frac) => {
                     let mut text = crate::i18n::pct(frac * 100.0);
                     if let Some(v) = pace.speed.filter(|v| *v >= 1.0) {
@@ -2955,7 +2955,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     }
                     match pace.eta_secs {
                         Some(r) => format!("{text} · {}", time_left(r as f32)),
-                        None => format!("{text} · {} {}", elapsed as u64, t!("sn")),
+                        None => format!("{text} · {}", elapsed_text(elapsed as u64)),
                     }
                 }
             };
@@ -3116,6 +3116,19 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
 /// "~45 sn", "~3 dk", "~1 sa 5 dk" (rounded; it is an estimate).
 pub(crate) fn fmt_duration(secs: f32) -> String {
     fmt_duration_with(secs, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")))
+}
+
+/// How long a running job has been going, in the units it has reached ("45 s", "3 min 20 s", "3 h 45 min").
+fn elapsed_text(secs: u64) -> String {
+    elapsed_text_with(secs, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")))
+}
+
+fn elapsed_text_with(secs: u64, units: (&str, &str, &str)) -> String {
+    // under a minute in whole seconds: `took_text_with` would show tenths and milliseconds, which flicker on a running job
+    if secs < 60 {
+        return format!("{secs} {}", units.0);
+    }
+    took_text_with(secs * 1000, units, '.')
 }
 
 /// "200 ms içinde tamamlandı": a finished job says how long it took (the owner, 2026-12-23), as one text with the time inside it for
@@ -3321,6 +3334,17 @@ mod tests {
         assert_eq!(glance_of(&ops), Glance { running: None, failed: Some((2, "y".into())) });
         // done past total does not exceed 100
         assert_eq!(glance_of(&[op(1, "z", OpPhase::Running, 9, 4)]).running, Some(("z".into(), Some(100))));
+    }
+
+    #[test]
+    fn a_running_job_counts_in_minutes_and_hours() {
+        let t = |s| super::elapsed_text_with(s, ("s", "min", "h"));
+        assert_eq!(t(0), "0 s");
+        assert_eq!(t(7), "7 s");
+        assert_eq!(t(59), "59 s");
+        assert_eq!(t(60), "1 min");
+        assert_eq!(t(200), "3 min 20 s");
+        assert_eq!(t(13_505), "3 h 45 min");
     }
 
     #[test]
